@@ -19,10 +19,10 @@
 """
 
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 
-from qgis.PyQt.QtCore import pyqtSignal, Qt, QTime
+from qgis.PyQt.QtCore import pyqtSignal, Qt, QTime, QDate
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QWidget,
@@ -37,6 +37,11 @@ from qgis.PyQt.QtWidgets import (
     QScrollArea,
     QComboBox,
     QTimeEdit,
+    QDateEdit,
+    QSpinBox,
+    QLineEdit,
+    QCheckBox,
+    QProgressBar,
     QGroupBox,
     QFormLayout,
     QMessageBox,
@@ -48,6 +53,14 @@ from .approval_card import ApprovalCard
 from .pipeline_viewer import PipelineViewerDialog
 from ..core.ai_core import PlanWorker
 from ..core.pipeline_manager import PipelineManager, PipelineRunWorker
+from ..core.settings_manager import SettingsManager
+from ..modules.sat_fetch import (
+    SatFetcher,
+    SceneSearchWorker,
+    SceneDownloadWorker,
+    supported_source_names,
+)
+from ..modules.osm_pull import load_raster
 
 
 class GeoGenieDockPanel(QDockWidget):
@@ -62,7 +75,10 @@ class GeoGenieDockPanel(QDockWidget):
 
     closingPlugin = pyqtSignal()
 
-    placeholder_tab_titles = ["Fetch", "Analyze"]
+    placeholder_tab_titles = ["Analyze"]
+
+    fetch_default_end_offset_days = 2
+    fetch_default_window_days = 7
 
     weekday_names = [
         "Monday",
@@ -87,6 +103,15 @@ class GeoGenieDockPanel(QDockWidget):
         self.last_user_prompt = ""
         self.last_generated_pipeline_name = None
 
+        self.settings_manager = SettingsManager()
+        self.sat_fetcher = SatFetcher(self.settings_manager)
+        self.scene_search_worker = None
+        self.scene_download_worker = None
+        self.last_search_results = []
+        self.scene_checkboxes = []
+        self.scene_progress_bars = []
+        self.selected_scene_indexes = []
+
         container_widget = QWidget()
         container_layout = QVBoxLayout(container_widget)
         container_layout.setContentsMargins(4, 4, 4, 4)
@@ -102,6 +127,7 @@ class GeoGenieDockPanel(QDockWidget):
 
         self.tab_widget = QTabWidget()
         self.tab_widget.addTab(self.build_ai_tab(), "AI")
+        self.tab_widget.addTab(self.build_fetch_tab(), "Fetch")
         for placeholder_title in self.placeholder_tab_titles:
             self.tab_widget.addTab(self.build_placeholder_tab(placeholder_title), placeholder_title)
         self.tab_widget.addTab(self.build_pipeline_tab(), "Pipeline")
@@ -165,6 +191,330 @@ class GeoGenieDockPanel(QDockWidget):
         ai_tab_layout.addWidget(self.pipeline_action_row)
 
         return ai_tab_widget
+
+    def build_fetch_tab(self):
+        """Build the Fetch tab: scene search controls plus a results list.
+
+        The search form carries a source dropdown, an area field, a date range
+        defaulting to today minus nine days through today minus two days, a
+        cloud cover spinbox, and a Search Scenes button. Below it a scrollable
+        results area lists one selectable row per found scene, and a Download
+        Selected button with an overall progress bar drives downloads. Search
+        and download both run on QThread workers so the QGIS UI never freezes.
+
+        :returns: A QWidget holding the Fetch tab controls.
+        :rtype: QWidget
+        """
+        fetch_tab_widget = QWidget()
+        fetch_tab_layout = QVBoxLayout(fetch_tab_widget)
+
+        search_form_layout = QFormLayout()
+
+        self.fetch_source_combo = QComboBox()
+        self.fetch_source_combo.addItems(supported_source_names)
+        search_form_layout.addRow("Source:", self.fetch_source_combo)
+
+        self.fetch_area_edit = QLineEdit()
+        self.fetch_area_edit.setPlaceholderText("Area name, for example: Sindh, Pakistan")
+        search_form_layout.addRow("Area:", self.fetch_area_edit)
+
+        today_date = QDate.currentDate()
+        default_end_date = today_date.addDays(-self.fetch_default_end_offset_days)
+        default_start_date = default_end_date.addDays(-self.fetch_default_window_days)
+
+        self.fetch_date_from_edit = QDateEdit(default_start_date)
+        self.fetch_date_from_edit.setCalendarPopup(True)
+        self.fetch_date_from_edit.setDisplayFormat("yyyy-MM-dd")
+        self.fetch_date_from_edit.setMaximumDate(today_date)
+        search_form_layout.addRow("Date from:", self.fetch_date_from_edit)
+
+        self.fetch_date_to_edit = QDateEdit(default_end_date)
+        self.fetch_date_to_edit.setCalendarPopup(True)
+        self.fetch_date_to_edit.setDisplayFormat("yyyy-MM-dd")
+        self.fetch_date_to_edit.setMaximumDate(today_date)
+        search_form_layout.addRow("Date to:", self.fetch_date_to_edit)
+
+        self.fetch_cloud_spinbox = QSpinBox()
+        self.fetch_cloud_spinbox.setRange(0, 100)
+        self.fetch_cloud_spinbox.setValue(30)
+        self.fetch_cloud_spinbox.setSuffix(" %")
+        search_form_layout.addRow("Cloud cover max:", self.fetch_cloud_spinbox)
+
+        fetch_tab_layout.addLayout(search_form_layout)
+
+        self.fetch_search_button = QPushButton("Search Scenes")
+        self.fetch_search_button.clicked.connect(self.start_scene_search)
+        fetch_tab_layout.addWidget(self.fetch_search_button)
+
+        self.fetch_status_label = QLabel("")
+        self.fetch_status_label.setWordWrap(True)
+        fetch_tab_layout.addWidget(self.fetch_status_label)
+
+        results_scroll_area = QScrollArea()
+        results_scroll_area.setWidgetResizable(True)
+        results_scroll_area.setFrameShape(QScrollArea.Shape.StyledPanel)
+        self.fetch_results_container = QWidget()
+        self.fetch_results_layout = QVBoxLayout(self.fetch_results_container)
+        self.fetch_results_layout.addStretch(1)
+        results_scroll_area.setWidget(self.fetch_results_container)
+        fetch_tab_layout.addWidget(results_scroll_area, 1)
+
+        self.fetch_overall_progress_bar = QProgressBar()
+        self.fetch_overall_progress_bar.setVisible(False)
+        fetch_tab_layout.addWidget(self.fetch_overall_progress_bar)
+
+        self.fetch_download_button = QPushButton("Download Selected")
+        self.fetch_download_button.clicked.connect(self.start_scene_download)
+        self.fetch_download_button.setEnabled(False)
+        fetch_tab_layout.addWidget(self.fetch_download_button)
+
+        return fetch_tab_widget
+
+    def set_fetch_status(self, message, is_error):
+        """Set the Fetch tab status label text and colour.
+
+        :param message: The status text to display.
+        :type message: str
+        :param is_error: When true the text is shown in red and also logged.
+        :type is_error: bool
+        """
+        if is_error:
+            self.fetch_status_label.setStyleSheet("color: red;")
+            self.append_log("Error: " + message)
+        else:
+            self.fetch_status_label.setStyleSheet("")
+        self.fetch_status_label.setText(message)
+
+    def clear_fetch_results(self):
+        """Remove every scene result row and reset the per scene tracking lists."""
+        while self.fetch_results_layout.count() > 1:
+            layout_item = self.fetch_results_layout.takeAt(0)
+            if layout_item.widget() is not None:
+                layout_item.widget().deleteLater()
+        self.scene_checkboxes = []
+        self.scene_progress_bars = []
+
+    def start_scene_search(self):
+        """Search for scenes on a background worker for the current form values.
+
+        Missing optional libraries degrade gracefully: a Landsat search with
+        landsatxplore absent surfaces the pip command in the status label and
+        Log tab rather than crashing. The Search Scenes button is disabled while
+        a search is running so a second request cannot be launched.
+        """
+        if self.scene_search_worker is not None and self.scene_search_worker.isRunning():
+            self.set_fetch_status("A search is already running. Please wait.", is_error=True)
+            return
+
+        area_name = self.fetch_area_edit.text().strip()
+        if not area_name:
+            self.set_fetch_status("Enter an area name before searching.", is_error=True)
+            return
+
+        if self.fetch_date_from_edit.date() > self.fetch_date_to_edit.date():
+            self.set_fetch_status("Date from must not be after date to.", is_error=True)
+            return
+
+        source = self.fetch_source_combo.currentText()
+        start_date = self.fetch_date_from_edit.date().toString("yyyy-MM-dd")
+        end_date = self.fetch_date_to_edit.date().toString("yyyy-MM-dd")
+        cloud_max = self.fetch_cloud_spinbox.value()
+
+        self.clear_fetch_results()
+        self.fetch_download_button.setEnabled(False)
+        self.fetch_search_button.setEnabled(False)
+        self.fetch_search_button.setText("Searching...")
+        self.set_fetch_status("Searching " + source + " over " + area_name + "...", is_error=False)
+        self.append_log(
+            "Scene search requested: " + source + " | " + area_name + " | "
+            + start_date + " to " + end_date + " | cloud <= " + str(cloud_max) + "%")
+
+        self.scene_search_worker = SceneSearchWorker(
+            self.sat_fetcher, source, area_name, start_date, end_date, cloud_max)
+        self.scene_search_worker.finished.connect(self.on_scene_search_finished)
+        self.scene_search_worker.error.connect(self.on_scene_search_error)
+        self.scene_search_worker.start()
+
+    def restore_search_button(self):
+        """Re-enable and relabel the Search Scenes button after a worker run."""
+        self.fetch_search_button.setEnabled(True)
+        self.fetch_search_button.setText("Search Scenes")
+
+    def on_scene_search_finished(self, found_scenes):
+        """Render the scene result rows for a finished search.
+
+        :param found_scenes: The scene dictionaries returned by the worker.
+        :type found_scenes: list
+        """
+        self.restore_search_button()
+        self.last_search_results = found_scenes
+
+        if not found_scenes:
+            self.set_fetch_status(
+                "No scenes found. Try a wider date range or higher cloud limit.",
+                is_error=False)
+            self.append_log("Scene search returned no results.")
+            return
+
+        for scene_index, scene in enumerate(found_scenes):
+            row_frame = QFrame()
+            row_frame.setFrameShape(QFrame.Shape.StyledPanel)
+            row_layout = QVBoxLayout(row_frame)
+            row_layout.setContentsMargins(6, 4, 6, 4)
+
+            top_row_layout = QHBoxLayout()
+            scene_checkbox = QCheckBox()
+            top_row_layout.addWidget(scene_checkbox)
+
+            cloud_text = "n/a"
+            if scene.get("cloud") is not None:
+                cloud_text = str(round(float(scene["cloud"]), 1)) + "%"
+            size_text = "unknown size"
+            if scene.get("size_mb") is not None:
+                size_text = str(round(float(scene["size_mb"]), 1)) + " MB"
+            scene_label = QLabel(
+                scene.get("date", "no date") + "  |  cloud: " + cloud_text
+                + "  |  " + size_text + "\n" + str(scene.get("id", "")))
+            scene_label.setWordWrap(True)
+            top_row_layout.addWidget(scene_label, 1)
+            row_layout.addLayout(top_row_layout)
+
+            scene_progress_bar = QProgressBar()
+            scene_progress_bar.setVisible(False)
+            row_layout.addWidget(scene_progress_bar)
+
+            self.fetch_results_layout.insertWidget(scene_index, row_frame)
+            self.scene_checkboxes.append(scene_checkbox)
+            self.scene_progress_bars.append(scene_progress_bar)
+
+        self.fetch_download_button.setEnabled(True)
+        self.set_fetch_status(
+            "Found " + str(len(found_scenes)) + " scenes. Select scenes and "
+            "click Download Selected.", is_error=False)
+        self.append_log("Scene search returned " + str(len(found_scenes)) + " results.")
+
+    def on_scene_search_error(self, error_message):
+        """Surface a scene search failure in the Fetch status label and Log tab.
+
+        :param error_message: The failure description from the worker.
+        :type error_message: str
+        """
+        self.restore_search_button()
+        self.set_fetch_status(error_message, is_error=True)
+
+    def start_scene_download(self):
+        """Download the checked scenes on a background worker into the output path.
+
+        The overall progress bar tracks completed scenes while each row's own
+        bar tracks that scene's byte progress. Search and download buttons are
+        disabled for the duration so the result list cannot change underneath a
+        running download.
+        """
+        if self.scene_download_worker is not None and self.scene_download_worker.isRunning():
+            self.set_fetch_status("A download is already running. Please wait.", is_error=True)
+            return
+
+        selected_scenes = []
+        self.selected_scene_indexes = []
+        for scene_index, scene_checkbox in enumerate(self.scene_checkboxes):
+            if scene_checkbox.isChecked():
+                selected_scenes.append(self.last_search_results[scene_index])
+                self.selected_scene_indexes.append(scene_index)
+
+        if not selected_scenes:
+            self.set_fetch_status("Select at least one scene to download.", is_error=True)
+            return
+
+        output_directory = self.settings_manager.get_output_save_path()
+        self.append_log(
+            "Downloading " + str(len(selected_scenes)) + " scenes to "
+            + output_directory)
+        self.tab_widget.setCurrentIndex(self.tab_widget.count() - 1)
+
+        self.fetch_search_button.setEnabled(False)
+        self.fetch_download_button.setEnabled(False)
+        self.fetch_download_button.setText("Downloading...")
+        self.fetch_overall_progress_bar.setVisible(True)
+        self.fetch_overall_progress_bar.setRange(0, len(selected_scenes))
+        self.fetch_overall_progress_bar.setValue(0)
+        for scene_index in self.selected_scene_indexes:
+            self.scene_progress_bars[scene_index].setVisible(True)
+            self.scene_progress_bars[scene_index].setValue(0)
+
+        self.scene_download_worker = SceneDownloadWorker(
+            self.sat_fetcher, selected_scenes, output_directory)
+        self.scene_download_worker.scene_progress.connect(self.on_scene_download_progress)
+        self.scene_download_worker.scene_finished.connect(self.on_scene_download_finished)
+        self.scene_download_worker.scene_failed.connect(self.on_scene_download_failed)
+        self.scene_download_worker.all_finished.connect(self.on_all_downloads_finished)
+        self.scene_download_worker.start()
+
+    def on_scene_download_progress(self, selection_index, percent):
+        """Update a scene's progress bar as its download streams.
+
+        :param selection_index: The index into the selected scene list.
+        :type selection_index: int
+        :param percent: The percent complete, or minus one when the source does
+            not report byte level progress.
+        :type percent: int
+        """
+        row_index = self.selected_scene_indexes[selection_index]
+        scene_progress_bar = self.scene_progress_bars[row_index]
+        if percent < 0:
+            scene_progress_bar.setRange(0, 0)
+        else:
+            scene_progress_bar.setRange(0, 100)
+            scene_progress_bar.setValue(percent)
+
+    def on_scene_download_finished(self, selection_index, downloaded_path):
+        """Auto-load a finished download into QGIS and log it.
+
+        :param selection_index: The index into the selected scene list.
+        :type selection_index: int
+        :param downloaded_path: The path the scene was written to.
+        :type downloaded_path: str
+        """
+        row_index = self.selected_scene_indexes[selection_index]
+        scene_progress_bar = self.scene_progress_bars[row_index]
+        scene_progress_bar.setRange(0, 100)
+        scene_progress_bar.setValue(100)
+        self.fetch_overall_progress_bar.setValue(
+            self.fetch_overall_progress_bar.value() + 1)
+        self.append_log("Downloaded: " + downloaded_path)
+
+        layer_name = os.path.splitext(os.path.basename(downloaded_path))[0]
+        try:
+            load_raster(downloaded_path, layer_name)
+            self.append_log("Loaded layer into QGIS: " + layer_name)
+        except Exception as load_error:
+            self.append_log(
+                "Downloaded but could not auto-load " + layer_name
+                + " (the archive may need extracting first): " + str(load_error))
+
+    def on_scene_download_failed(self, selection_index, error_message):
+        """Mark a single failed scene download and log the reason.
+
+        :param selection_index: The index into the selected scene list.
+        :type selection_index: int
+        :param error_message: The failure description from the worker.
+        :type error_message: str
+        """
+        row_index = self.selected_scene_indexes[selection_index]
+        scene_progress_bar = self.scene_progress_bars[row_index]
+        scene_progress_bar.setRange(0, 100)
+        scene_progress_bar.setValue(0)
+        self.fetch_overall_progress_bar.setValue(
+            self.fetch_overall_progress_bar.value() + 1)
+        self.append_log("Download failed for scene: " + error_message)
+
+    def on_all_downloads_finished(self):
+        """Restore the Fetch buttons once every selected download has finished."""
+        self.fetch_search_button.setEnabled(True)
+        self.fetch_download_button.setEnabled(True)
+        self.fetch_download_button.setText("Download Selected")
+        self.fetch_overall_progress_bar.setVisible(False)
+        self.set_fetch_status("Downloads finished. See the Log tab for details.", is_error=False)
+        self.append_log("All selected downloads finished.")
 
     def build_pipeline_tab(self):
         """Build the Pipeline tab: saved pipeline list plus scheduler generator.

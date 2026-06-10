@@ -27,7 +27,7 @@ google/gemma-4-31b-it:free, nvidia/nemotron-3-super-120b-a12b:free, openai/gpt-o
 - [x] Phase 1 (DONE): plugin skeleton, metadata.txt, settings_manager.py, settings_dialog.py, 5-tab dock skeleton, dependency checker, toolbar icon
 - [x] Phase 2 (DONE): ai_core.py, fallback chain, intent parsing to JSON, approval card UI
 - [x] Phase 3 (DONE): pipeline_manager.py, context JSON writer, code preview, subprocess execution, pipeline library tab, scheduler script generator
-- [ ] Phase 4: sat_fetch.py (Sentinel via sentinelsat, Landsat via landsatxplore, ASTER via Earthdata), scene search UI, osm_pull.py, auto-load layers
+- [x] Phase 4 (DONE): sat_fetch.py (Sentinel via Data Space STAC search + OData token download since sentinelsat cannot reach Data Space, Landsat via landsatxplore, ASTER via Earthdata CMR), scene search UI, osm_pull.py, auto-load layers
 - [ ] Phase 5: analyzer.py (NDVI/NDWI via gdal_calc), sar_flood.py (pyroSAR), AI threshold suggestion, classification approval flow
 - [ ] Phase 6: layout_chooser.py, AI auto .qpt generation, manual layout flow, .qpt reuse logic
 - [ ] Phase 7: progress bar, live log updates, result summary card
