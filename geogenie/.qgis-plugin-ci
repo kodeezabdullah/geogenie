@@ -1,0 +1,5 @@
+# qgis-plugin-ci configuration
+# See https://opengisch.github.io/qgis-plugin-ci/
+plugin_path: geogenie
+github_organization_slug: kodeezabdullah
+project_slug: geogenie
