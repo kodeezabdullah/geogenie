@@ -29,7 +29,7 @@ google/gemma-4-31b-it:free, nvidia/nemotron-3-super-120b-a12b:free, openai/gpt-o
 - [x] Phase 3 (DONE): pipeline_manager.py, context JSON writer, code preview, subprocess execution, pipeline library tab, scheduler script generator
 - [x] Phase 4 (DONE): sat_fetch.py (Sentinel via Data Space STAC search + OData token download since sentinelsat cannot reach Data Space, Landsat via landsatxplore, ASTER via Earthdata CMR), scene search UI, osm_pull.py, auto-load layers
 - [x] Phase 5 (DONE): analyzer.py (product extraction, NDVI/NDWI via the GDAL Python API + numpy, stats, classify, color ramps), sar_flood.py (pyroSAR identify + SNAP-free GRD export, dB conversion, flood mask), AI threshold suggestion in ai_core.py, Analyze tab classification approval flow, real NDVI/NDWI block in generated pipelines
-- [ ] Phase 6: layout_chooser.py, AI auto .qpt generation, manual layout flow, .qpt reuse logic
+- [x] Phase 6 (DONE): ui/layout_chooser.py (LayoutChooser dialog, LayoutPreviewDialog with Looks Good/Regenerate, ManualLayoutSetup with instruction label + QFileSystemWatcher on templates/), core/layout_generator.py (QgsPrintLayout builder: map, title, dynamic date expression, legend, scale bar, north arrow via QgsApplication.svgPaths with "N" label fallback, attribution, .qpt save via QgsReadWriteContext, PNG thumbnail rendering, orientation/title variation on Regenerate), template reuse check in the approval flow, real .qpt-based PDF/PNG export embedded in generated pipelines, Edit Layout button per Pipeline tab row
 - [ ] Phase 7: progress bar, live log updates, result summary card
 - [ ] Phase 8: error handling sweep, icon.png, README, clean ZIP, publish
 

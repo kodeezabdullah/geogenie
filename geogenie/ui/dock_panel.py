@@ -17,10 +17,14 @@
  generator) and connects plan approval to pipeline generation. Phase 4 wires
  the Fetch tab (scene search, download, auto-load). Phase 5 wires the Analyze
  tab: NDVI/NDWI on extracted products, SAR flood detection, result stats, the
- AI classification suggestion card, and classified layer styling.
+ AI classification suggestion card, and classified layer styling. Phase 6
+ wires the layout system: plan approval ensures a layout template exists (AI
+ Auto Layout with preview, or Manual Setup in the Layout Designer) and the
+ Pipeline tab gains an Edit Layout button per row.
 """
 
 import os
+import tempfile
 from datetime import datetime, timedelta
 from functools import partial
 
@@ -56,7 +60,9 @@ from qgis.core import QgsProject, QgsRasterLayer
 from .settings_dialog import SettingsDialog
 from .approval_card import ApprovalCard
 from .pipeline_viewer import PipelineViewerDialog
+from .layout_chooser import LayoutChooser, LayoutPreviewDialog, ManualLayoutSetup
 from ..core.ai_core import PlanWorker, ClassificationSuggestionWorker
+from ..core.layout_generator import LayoutGenerator
 from ..core.pipeline_manager import PipelineManager, PipelineRunWorker
 from ..core.settings_manager import SettingsManager
 from ..modules.sat_fetch import (
@@ -140,6 +146,8 @@ class GeoGenieDockPanel(QDockWidget):
         self.pipeline_run_worker = None
         self.last_user_prompt = ""
         self.last_generated_pipeline_name = None
+        self.layout_generator = LayoutGenerator()
+        self.manual_layout_setups = {}
 
         self.settings_manager = SettingsManager()
         self.sat_fetcher = SatFetcher(self.settings_manager)
@@ -1337,15 +1345,28 @@ class GeoGenieDockPanel(QDockWidget):
         """Generate the pipeline files for an approved plan.
 
         The original user prompt is carried into the plan so it lands in the
-        context JSON. On success the Run Now / View Code / Open Folder action
-        row appears under the approval card and the Pipeline tab list is
-        refreshed.
+        context JSON. Before generation the layout template for the pipeline
+        is checked: an existing templates/<name>.qpt is reused silently,
+        otherwise the LayoutChooser dialog offers AI Auto Layout or Manual
+        Setup. Cancelling the chooser still generates the pipeline; the
+        layout is simply asked for again later. On success the Run Now /
+        View Code / Open Folder action row appears under the approval card
+        and the Pipeline tab list is refreshed.
 
         :param plan_dictionary: The approved plan dictionary.
         :type plan_dictionary: dict
         """
         pipeline_name = plan_dictionary.get("pipeline_name", "untitled_pipeline")
         self.append_log("Plan approved: " + str(pipeline_name))
+
+        sanitized_pipeline_name = self.pipeline_manager.sanitize_pipeline_name(
+            pipeline_name)
+        if self.pipeline_manager.layout_template_exists(sanitized_pipeline_name):
+            self.append_log(
+                "Using existing layout template: "
+                + self.pipeline_manager.layout_template_path(sanitized_pipeline_name))
+        else:
+            self.ensure_layout_template(sanitized_pipeline_name, plan_dictionary)
 
         plan_dictionary["original_prompt"] = self.last_user_prompt
         try:
@@ -1364,6 +1385,113 @@ class GeoGenieDockPanel(QDockWidget):
             is_error=False)
         self.pipeline_action_row.setVisible(True)
         self.refresh_pipeline_list()
+
+    def ensure_layout_template(self, pipeline_name, plan_dictionary):
+        """Show the LayoutChooser for a pipeline with no template yet.
+
+        AI Auto Layout runs the generate / preview / regenerate loop on the
+        main thread (QgsLayout objects are not thread safe and generation is
+        fast). Manual Setup opens the Layout Designer with the save-as
+        instructions. Cancel just logs that the layout will be asked for
+        again; pipeline generation proceeds either way.
+
+        :param pipeline_name: The sanitized pipeline name (file stem).
+        :type pipeline_name: str
+        :param plan_dictionary: The approved plan dictionary.
+        :type plan_dictionary: dict
+        """
+        chooser_dialog = LayoutChooser(pipeline_name, self)
+        chooser_dialog.exec()
+
+        if chooser_dialog.selected_choice == LayoutChooser.choice_ai:
+            self.run_ai_layout_flow(pipeline_name, plan_dictionary)
+        elif chooser_dialog.selected_choice == LayoutChooser.choice_manual:
+            self.open_manual_layout_setup(pipeline_name)
+        else:
+            self.append_log(
+                "Layout setup cancelled for " + pipeline_name + ". The "
+                "layout will be asked for again on the pipeline's first run.")
+
+    def run_ai_layout_flow(self, pipeline_name, plan_dictionary):
+        """Generate a layout template with preview approval and regeneration.
+
+        Each Regenerate click increments the variation index so the next
+        template alternates the page orientation and title position. The
+        loop ends when the user approves the preview or a generation step
+        fails.
+
+        :param pipeline_name: The sanitized pipeline name (file stem).
+        :type pipeline_name: str
+        :param plan_dictionary: The approved plan dictionary.
+        :type plan_dictionary: dict
+        """
+        template_path = self.pipeline_manager.layout_template_path(pipeline_name)
+        thumbnail_path = os.path.join(
+            tempfile.gettempdir(), pipeline_name + "_layout_preview.png")
+        variation_index = 0
+
+        while True:
+            try:
+                self.layout_generator.generate_layout(
+                    plan_dictionary, template_path, variation_index)
+                self.layout_generator.render_thumbnail(template_path, thumbnail_path)
+            except Exception as layout_error:
+                self.show_error("AI layout generation failed: " + str(layout_error))
+                return
+            self.append_log("Layout template generated: " + template_path)
+
+            preview_dialog = LayoutPreviewDialog(pipeline_name, thumbnail_path, self)
+            preview_dialog.exec()
+            if preview_dialog.regenerate_requested:
+                variation_index = variation_index + 1
+                self.append_log("Regenerating the layout with a different arrangement...")
+                continue
+            self.append_log("Layout template approved: " + template_path)
+            return
+
+    def open_manual_layout_setup(self, pipeline_name):
+        """Open the Layout Designer for a pipeline's template and watch for it.
+
+        An existing template is loaded into the designer for editing. The
+        ManualLayoutSetup helper is kept alive in manual_layout_setups so its
+        file watcher survives until the template is saved.
+
+        :param pipeline_name: The sanitized pipeline name (file stem).
+        :type pipeline_name: str
+        """
+        template_path = self.pipeline_manager.layout_template_path(pipeline_name)
+        templates_directory = os.path.dirname(template_path)
+
+        manual_setup = ManualLayoutSetup(pipeline_name, templates_directory, self)
+        manual_setup.template_saved.connect(self.on_template_saved)
+        self.manual_layout_setups[pipeline_name] = manual_setup
+        try:
+            manual_setup.start()
+        except Exception as setup_error:
+            self.show_error("Manual layout setup failed: " + str(setup_error))
+            return
+
+        self.append_log(
+            "Layout Designer opened for " + pipeline_name + ". Arrange the "
+            "layout, then use Layout > Save as Template and save to: "
+            + template_path)
+
+    def on_template_saved(self, template_path):
+        """Log that a manually arranged template landed on disk.
+
+        :param template_path: The .qpt path the watcher detected.
+        :type template_path: str
+        """
+        self.append_log("Template saved: " + template_path)
+
+    def edit_pipeline_layout(self, pipeline_name):
+        """Open the manual layout setup for a saved pipeline's template.
+
+        :param pipeline_name: The pipeline name (file stem) from the list row.
+        :type pipeline_name: str
+        """
+        self.append_log("Edit Layout requested for pipeline: " + pipeline_name)
+        self.open_manual_layout_setup(pipeline_name)
 
     def run_generated_pipeline(self):
         """Run the pipeline generated from the most recently approved plan."""
@@ -1442,6 +1570,13 @@ class GeoGenieDockPanel(QDockWidget):
             view_button = QPushButton("View")
             view_button.clicked.connect(partial(self.view_pipeline, pipeline_name))
             row_layout.addWidget(view_button)
+
+            edit_layout_button = QPushButton("Edit Layout")
+            edit_layout_button.setToolTip(
+                "Open this pipeline's map layout template in the Layout Designer")
+            edit_layout_button.clicked.connect(
+                partial(self.edit_pipeline_layout, pipeline_name))
+            row_layout.addWidget(edit_layout_button)
 
             delete_button = QPushButton("Delete")
             delete_button.clicked.connect(partial(self.delete_pipeline, pipeline_name))

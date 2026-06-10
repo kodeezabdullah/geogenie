@@ -135,6 +135,34 @@ class PipelineManager:
             return unit_count
         return 30
 
+    def layout_template_path(self, pipeline_name):
+        """Return the full .qpt template path for a pipeline name.
+
+        Templates live in a templates/ subfolder under the pipeline save
+        path, one per pipeline, named after the sanitized pipeline name.
+
+        :param pipeline_name: The sanitized pipeline name (file stem).
+        :type pipeline_name: str
+
+        :returns: The full layout template file path.
+        :rtype: str
+        """
+        return os.path.join(
+            self.settings_manager.get_pipeline_save_path(),
+            "templates",
+            pipeline_name + ".qpt")
+
+    def layout_template_exists(self, pipeline_name):
+        """Return whether the layout template for a pipeline is on disk.
+
+        :param pipeline_name: The sanitized pipeline name (file stem).
+        :type pipeline_name: str
+
+        :returns: True when templates/<pipeline_name>.qpt exists.
+        :rtype: bool
+        """
+        return os.path.exists(self.layout_template_path(pipeline_name))
+
     def coerce_plan_integer(self, plan_value, default_value):
         """Return a plan value as an integer, falling back to a default.
 
@@ -285,6 +313,165 @@ class PipelineManager:
         section_lines.append("")
         return section_lines
 
+    def build_layout_export_section_lines(self, export_list, pipeline_name, section_rule):
+        """Build the LAYOUT + EXPORT section lines for a generated pipeline.
+
+        When the plan's export list asks for pdf or png the section embeds a
+        real, self-contained PyQGIS implementation: it initialises a headless
+        QgsApplication, loads the newest GeoTIFF under OUTPUT_DIR as the
+        analysis result layer, loads templates/<pipeline_name>.qpt through
+        QgsReadWriteContext, points every map item at the result layer and
+        its extent, and exports dated PDF and/or PNG files into OUTPUT_DIR
+        with QgsLayoutExporter. A missing template prints instructions
+        instead of failing. Any other requested export formats keep
+        structured TODO comments.
+
+        :param export_list: The export format names from the plan dictionary.
+        :type export_list: list
+        :param pipeline_name: The sanitized pipeline name (file stem).
+        :type pipeline_name: str
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the LAYOUT + EXPORT section.
+        :rtype: list
+        """
+        export_names = [str(export_item) for export_item in export_list]
+        lowered_exports = [export_name.lower() for export_name in export_names]
+        wants_pdf = any("pdf" in lowered_export for lowered_export in lowered_exports)
+        wants_png = any("png" in lowered_export for lowered_export in lowered_exports)
+
+        section_lines = [
+            section_rule,
+            "# LAYOUT + EXPORT",
+            section_rule,
+        ]
+
+        if not wants_pdf and not wants_png:
+            section_lines.extend([
+                "# No pdf or png export requested, so no layout is applied.",
+                "# Requested exports: "
+                + (", ".join(export_names) or "none requested") + ".",
+                "",
+            ])
+            return section_lines
+
+        section_lines.extend([
+            "import os",
+            "",
+            "TEMPLATE_PATH = os.path.join(BASE_DIR, \"templates\", "
+            + repr(pipeline_name + ".qpt") + ")",
+            "if not os.path.exists(TEMPLATE_PATH):",
+            "    print(\"Layout template not found: \" + TEMPLATE_PATH)",
+            "    print(\"Create it in GeoGenie (approve the plan again or use the\")",
+            "    print(\"Pipeline tab Edit Layout button), then rerun this pipeline\")",
+            "    print(\"to export the map.\")",
+            "else:",
+            "    from qgis.core import (",
+            "        QgsApplication,",
+            "        QgsLayoutExporter,",
+            "        QgsLayoutItemMap,",
+            "        QgsPrintLayout,",
+            "        QgsProject,",
+            "        QgsRasterLayer,",
+            "        QgsReadWriteContext,",
+            "    )",
+            "    from qgis.PyQt.QtXml import QDomDocument",
+            "",
+            "    qgis_application = QgsApplication([], False)",
+            "    qgis_application.initQgis()",
+            "",
+            "    export_project = QgsProject.instance()",
+            "",
+            "    # The newest GeoTIFF under OUTPUT_DIR is taken as the analysis",
+            "    # result layer for the exported map.",
+            "    newest_result_path = \"\"",
+            "    newest_result_time = 0.0",
+            "    for result_file_name in os.listdir(OUTPUT_DIR):",
+            "        if result_file_name.lower().endswith(\".tif\"):",
+            "            result_file_path = os.path.join(OUTPUT_DIR, result_file_name)",
+            "            result_file_time = os.path.getmtime(result_file_path)",
+            "            if result_file_time > newest_result_time:",
+            "                newest_result_time = result_file_time",
+            "                newest_result_path = result_file_path",
+            "",
+            "    result_layer = None",
+            "    if newest_result_path == \"\":",
+            "        print(\"No result GeoTIFF found in \" + OUTPUT_DIR",
+            "              + \"; the map keeps the template extent.\")",
+            "    else:",
+            "        result_layer = QgsRasterLayer(",
+            "            newest_result_path,",
+            "            os.path.splitext(os.path.basename(newest_result_path))[0])",
+            "        if result_layer.isValid():",
+            "            export_project.addMapLayer(result_layer)",
+            "        else:",
+            "            print(\"Could not load result raster: \" + newest_result_path)",
+            "            result_layer = None",
+            "",
+            "    template_document = QDomDocument()",
+            "    with open(TEMPLATE_PATH, \"r\", encoding=\"utf-8\") as template_file:",
+            "        template_document.setContent(template_file.read())",
+            "    export_layout = QgsPrintLayout(export_project)",
+            "    export_layout.loadFromTemplate(template_document, QgsReadWriteContext())",
+            "",
+            "    if result_layer is not None:",
+            "        for layout_item in export_layout.items():",
+            "            if isinstance(layout_item, QgsLayoutItemMap):",
+            "                layout_item.setLayers([result_layer])",
+            "                layout_item.setExtent(result_layer.extent())",
+            "",
+            "    layout_exporter = QgsLayoutExporter(export_layout)",
+            "    export_stamp = end_date.strftime(\"%Y%m%d\")",
+        ])
+
+        if wants_pdf:
+            section_lines.extend([
+                "",
+                "    pdf_export_path = os.path.join(",
+                "        OUTPUT_DIR, " + repr(pipeline_name + "_map_")
+                + " + export_stamp + \".pdf\")",
+                "    pdf_result = layout_exporter.exportToPdf(",
+                "        pdf_export_path, QgsLayoutExporter.PdfExportSettings())",
+                "    if pdf_result == QgsLayoutExporter.Success:",
+                "        print(\"Exported PDF map: \" + pdf_export_path)",
+                "    else:",
+                "        print(\"PDF export failed with code \" + str(pdf_result))",
+            ])
+
+        if wants_png:
+            section_lines.extend([
+                "",
+                "    png_export_path = os.path.join(",
+                "        OUTPUT_DIR, " + repr(pipeline_name + "_map_")
+                + " + export_stamp + \".png\")",
+                "    png_result = layout_exporter.exportToImage(",
+                "        png_export_path, QgsLayoutExporter.ImageExportSettings())",
+                "    if png_result == QgsLayoutExporter.Success:",
+                "        print(\"Exported PNG map: \" + png_export_path)",
+                "    else:",
+                "        print(\"PNG export failed with code \" + str(png_result))",
+            ])
+
+        section_lines.extend([
+            "",
+            "    qgis_application.exitQgis()",
+        ])
+
+        remaining_exports = []
+        for export_name, lowered_export in zip(export_names, lowered_exports):
+            if "pdf" not in lowered_export and "png" not in lowered_export:
+                remaining_exports.append(export_name)
+        if remaining_exports:
+            section_lines.extend([
+                "",
+                "# TODO: export formats not yet embedded in generated pipelines: "
+                + ", ".join(remaining_exports) + ".",
+            ])
+
+        section_lines.append("")
+        return section_lines
+
     def generate_pipeline(self, plan_dictionary):
         """Write the pipeline script and context JSON for an approved plan.
 
@@ -292,9 +479,10 @@ class PipelineManager:
         when missing. The script is a syntactically valid standalone PyQGIS
         program: its PARAMETERS section is editable and dates are always
         computed dynamically. Since Phase 5 the ANALYSIS section embeds a real
-        NDVI/NDWI implementation when the plan asks for those indices; the
-        remaining workflow sections hold structured TODO comments until later
-        phases fill in the real implementations.
+        NDVI/NDWI implementation when the plan asks for those indices, and
+        since Phase 6 the LAYOUT + EXPORT section embeds real template based
+        PDF/PNG map export; the remaining workflow sections hold structured
+        TODO comments until later phases fill in the real implementations.
 
         :param plan_dictionary: The approved plan. The optional key
             original_prompt carries the user prompt into the context JSON.
@@ -408,14 +596,11 @@ class PipelineManager:
         script_lines.extend(
             self.build_analysis_section_lines(analysis_list, section_rule))
 
+        script_lines.extend(
+            self.build_layout_export_section_lines(
+                export_list, pipeline_name, section_rule))
+
         script_lines.extend([
-            section_rule,
-            "# LAYOUT + EXPORT",
-            section_rule,
-            "# TODO Phase 6: apply the layout template "
-            + layout_template_relative_path + " and export: "
-            + (", ".join(str(item) for item in export_list) or "none requested") + ".",
-            "",
             "print(\"GeoGenie pipeline " + pipeline_name + " finished.\")",
             "",
         ])
