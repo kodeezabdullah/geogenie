@@ -14,15 +14,17 @@
  Phase 2 built out the AI tab (prompt, plan generation, approval card) and the
  Log tab (timestamped append-only log with a manual clear). Phase 3 wires the
  Pipeline tab (saved pipeline list with Run/View/Delete, scheduler script
- generator) and connects plan approval to pipeline generation. Fetch and
- Analyze stay as placeholders until later phases.
+ generator) and connects plan approval to pipeline generation. Phase 4 wires
+ the Fetch tab (scene search, download, auto-load). Phase 5 wires the Analyze
+ tab: NDVI/NDWI on extracted products, SAR flood detection, result stats, the
+ AI classification suggestion card, and classified layer styling.
 """
 
 import os
 from datetime import datetime, timedelta
 from functools import partial
 
-from qgis.PyQt.QtCore import pyqtSignal, Qt, QTime, QDate
+from qgis.PyQt.QtCore import pyqtSignal, QTime, QDate
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QWidget,
@@ -39,19 +41,22 @@ from qgis.PyQt.QtWidgets import (
     QTimeEdit,
     QDateEdit,
     QSpinBox,
+    QDoubleSpinBox,
     QLineEdit,
     QCheckBox,
     QProgressBar,
     QGroupBox,
     QFormLayout,
     QMessageBox,
+    QFileDialog,
     QFrame,
 )
+from qgis.core import QgsProject, QgsRasterLayer
 
 from .settings_dialog import SettingsDialog
 from .approval_card import ApprovalCard
 from .pipeline_viewer import PipelineViewerDialog
-from ..core.ai_core import PlanWorker
+from ..core.ai_core import PlanWorker, ClassificationSuggestionWorker
 from ..core.pipeline_manager import PipelineManager, PipelineRunWorker
 from ..core.settings_manager import SettingsManager
 from ..modules.sat_fetch import (
@@ -61,6 +66,14 @@ from ..modules.sat_fetch import (
     supported_source_names,
 )
 from ..modules.osm_pull import load_raster
+from ..modules.analyzer import (
+    Analyzer,
+    AnalysisWorker,
+    ClassifyWorker,
+    apply_color_ramp,
+    apply_classified_ramp,
+)
+from ..modules.sar_flood import SarFlood, FloodAnalysisWorker, FloodMaskWorker
 
 
 class GeoGenieDockPanel(QDockWidget):
@@ -75,10 +88,35 @@ class GeoGenieDockPanel(QDockWidget):
 
     closingPlugin = pyqtSignal()
 
-    placeholder_tab_titles = ["Analyze"]
-
     fetch_default_end_offset_days = 2
     fetch_default_window_days = 7
+
+    analysis_type_ndvi = "NDVI"
+    analysis_type_ndwi = "NDWI"
+    analysis_type_flood = "Flood Detection (SAR)"
+    analysis_type_lulc = "LULC Classification"
+    analysis_type_change = "Change Detection"
+
+    coming_later_analysis_types = [analysis_type_lulc, analysis_type_change]
+
+    # Default manual breakpoints as (threshold_upper, label) per analysis.
+    default_breakpoints = {
+        "ndvi": [
+            (0.0, "water / no vegetation"),
+            (0.2, "bare soil"),
+            (0.4, "sparse vegetation"),
+            (0.6, "moderate vegetation"),
+            (1.0, "dense vegetation"),
+        ],
+        "ndwi": [
+            (0.0, "dry land"),
+            (0.3, "moist / wetland"),
+            (1.0, "open water"),
+        ],
+        "flood": [
+            (-3.0, "flooded"),
+        ],
+    }
 
     weekday_names = [
         "Monday",
@@ -112,6 +150,20 @@ class GeoGenieDockPanel(QDockWidget):
         self.scene_progress_bars = []
         self.selected_scene_indexes = []
 
+        self.analyzer = Analyzer()
+        self.sar_flood = SarFlood()
+        self.analysis_worker = None
+        self.flood_analysis_worker = None
+        self.classify_worker = None
+        self.flood_mask_worker = None
+        self.suggestion_worker = None
+        self.last_analysis_result = None
+        self.last_suggestion = None
+        self.last_applied_labels = []
+        self.manual_threshold_spinboxes = []
+        self.manual_label_edits = []
+        self.analyze_browsed_paths = []
+
         container_widget = QWidget()
         container_layout = QVBoxLayout(container_widget)
         container_layout.setContentsMargins(4, 4, 4, 4)
@@ -128,8 +180,7 @@ class GeoGenieDockPanel(QDockWidget):
         self.tab_widget = QTabWidget()
         self.tab_widget.addTab(self.build_ai_tab(), "AI")
         self.tab_widget.addTab(self.build_fetch_tab(), "Fetch")
-        for placeholder_title in self.placeholder_tab_titles:
-            self.tab_widget.addTab(self.build_placeholder_tab(placeholder_title), placeholder_title)
+        self.tab_widget.addTab(self.build_analyze_tab(), "Analyze")
         self.tab_widget.addTab(self.build_pipeline_tab(), "Pipeline")
         self.tab_widget.addTab(self.build_log_tab(), "Log")
         container_layout.addWidget(self.tab_widget)
@@ -516,6 +567,618 @@ class GeoGenieDockPanel(QDockWidget):
         self.set_fetch_status("Downloads finished. See the Log tab for details.", is_error=False)
         self.append_log("All selected downloads finished.")
 
+    def build_analyze_tab(self):
+        """Build the Analyze tab: input pickers, analysis choice, results card.
+
+        The input dropdown lists the current project's raster layers plus any
+        files added through Browse. The analysis dropdown offers NDVI, NDWI,
+        and SAR flood detection, with LULC and change detection listed but
+        deferred to a later version. After a run the results group shows the
+        statistics and the classification group carries the AI suggestion
+        card with Use AI Values and Set Manually flows. All heavy work runs
+        on QThread workers with progress streamed to the Log tab.
+
+        :returns: A QWidget holding the Analyze tab controls.
+        :rtype: QWidget
+        """
+        analyze_tab_widget = QWidget()
+        analyze_tab_layout = QVBoxLayout(analyze_tab_widget)
+
+        input_form_layout = QFormLayout()
+
+        input_row_widget = QWidget()
+        input_row_layout = QHBoxLayout(input_row_widget)
+        input_row_layout.setContentsMargins(0, 0, 0, 0)
+        self.analyze_input_combo = QComboBox()
+        input_row_layout.addWidget(self.analyze_input_combo, 1)
+        analyze_refresh_button = QPushButton("Refresh")
+        analyze_refresh_button.setToolTip("Re-read the project raster layers")
+        analyze_refresh_button.clicked.connect(self.populate_analyze_layer_combos)
+        input_row_layout.addWidget(analyze_refresh_button)
+        analyze_input_browse_button = QPushButton("Browse...")
+        analyze_input_browse_button.clicked.connect(self.browse_analyze_input)
+        input_row_layout.addWidget(analyze_input_browse_button)
+        input_form_layout.addRow("Input:", input_row_widget)
+
+        self.analyze_type_combo = QComboBox()
+        self.analyze_type_combo.addItems([
+            self.analysis_type_ndvi,
+            self.analysis_type_ndwi,
+            self.analysis_type_flood,
+            self.analysis_type_lulc,
+            self.analysis_type_change,
+        ])
+        self.analyze_type_combo.currentTextChanged.connect(
+            self.on_analysis_type_changed)
+        input_form_layout.addRow("Analysis:", self.analyze_type_combo)
+
+        self.analyze_before_label = QLabel("Before image:")
+        before_row_widget = QWidget()
+        before_row_layout = QHBoxLayout(before_row_widget)
+        before_row_layout.setContentsMargins(0, 0, 0, 0)
+        self.analyze_before_combo = QComboBox()
+        before_row_layout.addWidget(self.analyze_before_combo, 1)
+        analyze_before_browse_button = QPushButton("Browse...")
+        analyze_before_browse_button.clicked.connect(self.browse_analyze_before)
+        before_row_layout.addWidget(analyze_before_browse_button)
+        self.analyze_before_row = before_row_widget
+        input_form_layout.addRow(self.analyze_before_label, before_row_widget)
+
+        analyze_tab_layout.addLayout(input_form_layout)
+
+        self.analyze_run_button = QPushButton("Run Analysis")
+        self.analyze_run_button.clicked.connect(self.run_analysis)
+        analyze_tab_layout.addWidget(self.analyze_run_button)
+
+        self.analyze_status_label = QLabel("")
+        self.analyze_status_label.setWordWrap(True)
+        analyze_tab_layout.addWidget(self.analyze_status_label)
+
+        results_scroll_area = QScrollArea()
+        results_scroll_area.setWidgetResizable(True)
+        results_scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        results_container = QWidget()
+        results_container_layout = QVBoxLayout(results_container)
+        results_container_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.analyze_results_group = QGroupBox("Analysis result")
+        results_group_layout = QVBoxLayout(self.analyze_results_group)
+        self.analyze_results_label = QLabel("")
+        self.analyze_results_label.setWordWrap(True)
+        results_group_layout.addWidget(self.analyze_results_label)
+        self.analyze_results_group.setVisible(False)
+        results_container_layout.addWidget(self.analyze_results_group)
+
+        self.analyze_classify_group = QGroupBox("Classification")
+        classify_group_layout = QVBoxLayout(self.analyze_classify_group)
+
+        self.analyze_suggestion_label = QLabel(
+            "Request an AI suggestion or set breakpoints manually.")
+        self.analyze_suggestion_label.setWordWrap(True)
+        classify_group_layout.addWidget(self.analyze_suggestion_label)
+
+        classify_button_row_layout = QHBoxLayout()
+        self.analyze_ai_suggest_button = QPushButton("Get AI Suggestion")
+        self.analyze_ai_suggest_button.clicked.connect(self.start_ai_suggestion)
+        classify_button_row_layout.addWidget(self.analyze_ai_suggest_button)
+        self.analyze_use_ai_button = QPushButton("Use AI Values")
+        self.analyze_use_ai_button.clicked.connect(self.use_ai_values)
+        self.analyze_use_ai_button.setVisible(False)
+        classify_button_row_layout.addWidget(self.analyze_use_ai_button)
+        self.analyze_manual_button = QPushButton("Set Manually")
+        self.analyze_manual_button.clicked.connect(self.enter_manual_mode)
+        classify_button_row_layout.addWidget(self.analyze_manual_button)
+        classify_button_row_layout.addStretch(1)
+        classify_group_layout.addLayout(classify_button_row_layout)
+
+        self.manual_editor_container = QWidget()
+        self.manual_editor_layout = QVBoxLayout(self.manual_editor_container)
+        self.manual_editor_layout.setContentsMargins(0, 0, 0, 0)
+        self.manual_editor_container.setVisible(False)
+        classify_group_layout.addWidget(self.manual_editor_container)
+
+        self.analyze_apply_button = QPushButton("Apply Classification")
+        self.analyze_apply_button.clicked.connect(self.apply_manual_classification)
+        self.analyze_apply_button.setVisible(False)
+        classify_group_layout.addWidget(self.analyze_apply_button)
+
+        self.analyze_classify_group.setVisible(False)
+        results_container_layout.addWidget(self.analyze_classify_group)
+
+        results_container_layout.addStretch(1)
+        results_scroll_area.setWidget(results_container)
+        analyze_tab_layout.addWidget(results_scroll_area, 1)
+
+        self.populate_analyze_layer_combos()
+        self.on_analysis_type_changed(self.analyze_type_combo.currentText())
+
+        return analyze_tab_widget
+
+    def set_analyze_status(self, message, is_error):
+        """Set the Analyze tab status label text and colour.
+
+        :param message: The status text to display.
+        :type message: str
+        :param is_error: When true the text is shown in red and also logged.
+        :type is_error: bool
+        """
+        if is_error:
+            self.analyze_status_label.setStyleSheet("color: red;")
+            self.append_log("Error: " + message)
+        else:
+            self.analyze_status_label.setStyleSheet("")
+        self.analyze_status_label.setText(message)
+
+    def populate_analyze_layer_combos(self):
+        """Fill the input and before combos with project rasters and browsed files.
+
+        Each item's user data carries the file path the analysis will read.
+        The current selections survive repopulation when their paths are
+        still present.
+        """
+        previous_input_path = self.analyze_input_combo.currentData()
+        previous_before_path = self.analyze_before_combo.currentData()
+        self.analyze_input_combo.clear()
+        self.analyze_before_combo.clear()
+
+        for map_layer in QgsProject.instance().mapLayers().values():
+            if isinstance(map_layer, QgsRasterLayer):
+                source_path = map_layer.source().split("|")[0]
+                self.analyze_input_combo.addItem(map_layer.name(), source_path)
+                self.analyze_before_combo.addItem(map_layer.name(), source_path)
+
+        for browsed_path in self.analyze_browsed_paths:
+            browsed_name = os.path.basename(browsed_path)
+            self.analyze_input_combo.addItem(browsed_name, browsed_path)
+            self.analyze_before_combo.addItem(browsed_name, browsed_path)
+
+        if previous_input_path is not None:
+            previous_index = self.analyze_input_combo.findData(previous_input_path)
+            if previous_index >= 0:
+                self.analyze_input_combo.setCurrentIndex(previous_index)
+        if previous_before_path is not None:
+            previous_index = self.analyze_before_combo.findData(previous_before_path)
+            if previous_index >= 0:
+                self.analyze_before_combo.setCurrentIndex(previous_index)
+
+    def browse_analyze_file(self, target_combo):
+        """Open a file dialog and add the chosen file to an analyze combo.
+
+        :param target_combo: The combo the chosen file is added to.
+        :type target_combo: QComboBox
+        """
+        chosen_path, chosen_filter = QFileDialog.getOpenFileName(
+            self,
+            "Choose a raster or downloaded product",
+            self.settings_manager.get_output_save_path(),
+            "Rasters and products (*.tif *.tiff *.jp2 *.zip *.tar *.tar.gz "
+            "*.tgz);;All files (*.*)")
+        if not chosen_path:
+            return
+        if chosen_path not in self.analyze_browsed_paths:
+            self.analyze_browsed_paths.append(chosen_path)
+        self.populate_analyze_layer_combos()
+        chosen_index = target_combo.findData(chosen_path)
+        if chosen_index >= 0:
+            target_combo.setCurrentIndex(chosen_index)
+
+    def browse_analyze_input(self):
+        """Browse for the main analysis input file."""
+        self.browse_analyze_file(self.analyze_input_combo)
+
+    def browse_analyze_before(self):
+        """Browse for the flood detection before image file."""
+        self.browse_analyze_file(self.analyze_before_combo)
+
+    def on_analysis_type_changed(self, analysis_type_text):
+        """React to the analysis dropdown: toggle flood inputs, gate stubs.
+
+        :param analysis_type_text: The selected analysis display name.
+        :type analysis_type_text: str
+        """
+        is_flood = analysis_type_text == self.analysis_type_flood
+        self.analyze_before_label.setVisible(is_flood)
+        self.analyze_before_row.setVisible(is_flood)
+
+        if analysis_type_text in self.coming_later_analysis_types:
+            self.analyze_run_button.setEnabled(False)
+            self.set_analyze_status(
+                analysis_type_text + " is coming in a later version.",
+                is_error=False)
+        else:
+            self.analyze_run_button.setEnabled(True)
+            if self.analyze_status_label.text().endswith("later version."):
+                self.set_analyze_status("", is_error=False)
+
+    def analysis_workers_busy(self):
+        """Return True when any Analyze tab worker is still running.
+
+        :returns: Whether an analysis, classification, or suggestion worker
+            is active.
+        :rtype: bool
+        """
+        for active_worker in (
+                self.analysis_worker, self.flood_analysis_worker,
+                self.classify_worker, self.flood_mask_worker,
+                self.suggestion_worker):
+            if active_worker is not None and active_worker.isRunning():
+                return True
+        return False
+
+    def run_analysis(self):
+        """Start the selected analysis on a background worker.
+
+        NDVI and NDWI run through AnalysisWorker on the selected product;
+        flood detection runs through FloodAnalysisWorker on the before and
+        after pair. Progress streams to the Log tab and the run button is
+        disabled until the worker finishes.
+        """
+        if self.analysis_workers_busy():
+            self.set_analyze_status(
+                "An analysis step is already running. Please wait.", is_error=True)
+            return
+
+        input_path = self.analyze_input_combo.currentData()
+        if not input_path:
+            self.set_analyze_status(
+                "Pick an input layer or browse to a downloaded product first.",
+                is_error=True)
+            return
+
+        analysis_type_text = self.analyze_type_combo.currentText()
+        output_directory = self.settings_manager.get_output_save_path()
+
+        self.analyze_results_group.setVisible(False)
+        self.analyze_classify_group.setVisible(False)
+        self.analyze_use_ai_button.setVisible(False)
+        self.clear_manual_rows()
+        self.last_analysis_result = None
+        self.last_suggestion = None
+
+        self.analyze_run_button.setEnabled(False)
+        self.analyze_run_button.setText("Running...")
+        self.set_analyze_status("Running " + analysis_type_text + "...", is_error=False)
+        self.append_log("Analysis requested: " + analysis_type_text + " on " + input_path)
+
+        if analysis_type_text == self.analysis_type_flood:
+            before_path = self.analyze_before_combo.currentData()
+            if not before_path:
+                self.restore_analyze_run_button()
+                self.set_analyze_status(
+                    "Flood detection needs a before image. Pick or browse one.",
+                    is_error=True)
+                return
+            self.flood_analysis_worker = FloodAnalysisWorker(
+                self.sar_flood, before_path, input_path, output_directory)
+            self.flood_analysis_worker.progress.connect(self.append_log)
+            self.flood_analysis_worker.finished.connect(self.on_analysis_ready)
+            self.flood_analysis_worker.error.connect(self.on_analysis_error)
+            self.flood_analysis_worker.start()
+            return
+
+        self.analysis_worker = AnalysisWorker(
+            self.analyzer, analysis_type_text.lower(), input_path, output_directory)
+        self.analysis_worker.progress.connect(self.append_log)
+        self.analysis_worker.finished.connect(self.on_analysis_ready)
+        self.analysis_worker.error.connect(self.on_analysis_error)
+        self.analysis_worker.start()
+
+    def restore_analyze_run_button(self):
+        """Re-enable and relabel the Run Analysis button after a worker run."""
+        self.analyze_run_button.setEnabled(True)
+        self.analyze_run_button.setText("Run Analysis")
+
+    def on_analysis_ready(self, analysis_result):
+        """Show the result stats and classification card for a finished run.
+
+        Index results are loaded into QGIS with their colour ramp; flood runs
+        load both dB rasters so the user can inspect them before masking.
+
+        :param analysis_result: The result dict from the analysis worker.
+        :type analysis_result: dict
+        """
+        self.restore_analyze_run_button()
+        self.last_analysis_result = analysis_result
+        analysis_type = analysis_result["analysis_type"]
+        result_stats = analysis_result["stats"]
+
+        if analysis_type == "flood":
+            for db_role in ("before_db_path", "after_db_path"):
+                db_path = analysis_result[db_role]
+                layer_name = os.path.splitext(os.path.basename(db_path))[0]
+                try:
+                    load_raster(db_path, layer_name)
+                    self.append_log("Loaded layer into QGIS: " + layer_name)
+                except Exception as load_error:
+                    self.append_log(
+                        "Could not auto-load " + layer_name + ": " + str(load_error))
+            results_text = (
+                "Backscatter difference (after - before, dB)\n"
+                "mean: " + str(result_stats["difference_mean"])
+                + " | min: " + str(result_stats["difference_min"])
+                + " | max: " + str(result_stats["difference_max"]) + "\n"
+                "5th percentile: " + str(result_stats["percentile_5"])
+                + " | 10th: " + str(result_stats["percentile_10"])
+                + " | 25th: " + str(result_stats["percentile_25"]) + "\n"
+                "Pixels dropping more than 3 dB: "
+                + str(result_stats["percent_below_minus_3_db"]) + "%\n"
+                "Valid overlap coverage: "
+                + str(result_stats["valid_pixel_percent"]) + "%")
+        else:
+            output_path = analysis_result["output_path"]
+            layer_name = os.path.splitext(os.path.basename(output_path))[0]
+            try:
+                result_layer = load_raster(output_path, layer_name)
+                apply_color_ramp(result_layer, analysis_type)
+                self.append_log("Loaded styled result layer: " + layer_name)
+            except Exception as load_error:
+                self.append_log(
+                    "Result written but could not auto-load " + layer_name
+                    + ": " + str(load_error))
+            results_text = (
+                analysis_type.upper() + " result: " + output_path + "\n"
+                "mean: " + str(result_stats["mean"])
+                + " | min: " + str(result_stats["min"])
+                + " | max: " + str(result_stats["max"]) + "\n"
+                "Pixels above 0.4: " + str(result_stats["percent_above_0_4"])
+                + "%\n"
+                "Valid pixel coverage: "
+                + str(result_stats["valid_pixel_percent"]) + "%")
+
+        self.analyze_results_label.setText(results_text)
+        self.analyze_results_group.setVisible(True)
+        self.analyze_suggestion_label.setText(
+            "Request an AI suggestion or set breakpoints manually.")
+        self.analyze_classify_group.setVisible(True)
+        self.set_analyze_status(
+            "Analysis finished. Review the result, then classify it.",
+            is_error=False)
+        self.append_log("Analysis finished: " + analysis_type + " | " + str(result_stats))
+
+    def on_analysis_error(self, error_message):
+        """Surface an analysis failure in the status label and Log tab.
+
+        :param error_message: The failure description from the worker.
+        :type error_message: str
+        """
+        self.restore_analyze_run_button()
+        self.set_analyze_status(error_message, is_error=True)
+
+    def start_ai_suggestion(self):
+        """Request classification breakpoints from the AI for the last result.
+
+        This is the only network call in the analysis workflow and it only
+        runs when the user clicks the button.
+        """
+        if self.last_analysis_result is None:
+            self.set_analyze_status("Run an analysis first.", is_error=True)
+            return
+        if self.suggestion_worker is not None and self.suggestion_worker.isRunning():
+            self.set_analyze_status(
+                "A suggestion request is already running. Please wait.",
+                is_error=True)
+            return
+
+        self.analyze_ai_suggest_button.setEnabled(False)
+        self.analyze_ai_suggest_button.setText("Asking AI...")
+        self.append_log(
+            "AI classification suggestion requested for "
+            + self.last_analysis_result["analysis_type"])
+
+        self.suggestion_worker = ClassificationSuggestionWorker(
+            self.last_analysis_result["stats"],
+            self.last_analysis_result["analysis_type"])
+        self.suggestion_worker.model_switched.connect(self.on_model_switched)
+        self.suggestion_worker.finished.connect(self.on_suggestion_ready)
+        self.suggestion_worker.error.connect(self.on_suggestion_error)
+        self.suggestion_worker.start()
+
+    def restore_suggest_button(self):
+        """Re-enable and relabel the Get AI Suggestion button."""
+        self.analyze_ai_suggest_button.setEnabled(True)
+        self.analyze_ai_suggest_button.setText("Get AI Suggestion")
+
+    def on_suggestion_ready(self, suggestion_dictionary):
+        """Render the AI suggested classes and reveal the Use AI Values button.
+
+        :param suggestion_dictionary: The validated suggestion with classes
+            and explanation keys.
+        :type suggestion_dictionary: dict
+        """
+        self.restore_suggest_button()
+        self.last_suggestion = suggestion_dictionary
+
+        suggestion_lines = ["AI suggested classes:"]
+        previous_threshold = None
+        for suggested_class in suggestion_dictionary["classes"]:
+            threshold_upper = suggested_class["threshold_upper"]
+            if previous_threshold is None:
+                range_text = "<= " + str(threshold_upper)
+            else:
+                range_text = str(previous_threshold) + " to " + str(threshold_upper)
+            suggestion_lines.append(
+                "  " + range_text + "  :  " + suggested_class["label"])
+            previous_threshold = threshold_upper
+        explanation_text = suggestion_dictionary.get("explanation", "")
+        if explanation_text:
+            suggestion_lines.append(explanation_text)
+
+        self.analyze_suggestion_label.setText("\n".join(suggestion_lines))
+        self.analyze_use_ai_button.setVisible(True)
+        self.append_log("AI suggestion received: " + str(suggestion_dictionary))
+
+    def on_suggestion_error(self, error_message):
+        """Surface a suggestion failure in the status label and Log tab.
+
+        :param error_message: The failure description from the worker.
+        :type error_message: str
+        """
+        self.restore_suggest_button()
+        self.set_analyze_status(error_message, is_error=True)
+
+    def use_ai_values(self):
+        """Apply the AI suggested breakpoints as the classification."""
+        if self.last_suggestion is None:
+            self.set_analyze_status("No AI suggestion available yet.", is_error=True)
+            return
+        thresholds = [suggested_class["threshold_upper"]
+                      for suggested_class in self.last_suggestion["classes"]]
+        labels = [suggested_class["label"]
+                  for suggested_class in self.last_suggestion["classes"]]
+        self.start_classification(thresholds, labels)
+
+    def clear_manual_rows(self):
+        """Remove every manual breakpoint editor row and hide the editor."""
+        while self.manual_editor_layout.count() > 0:
+            layout_item = self.manual_editor_layout.takeAt(0)
+            if layout_item.widget() is not None:
+                layout_item.widget().deleteLater()
+        self.manual_threshold_spinboxes = []
+        self.manual_label_edits = []
+        self.manual_editor_container.setVisible(False)
+        self.analyze_apply_button.setVisible(False)
+
+    def enter_manual_mode(self):
+        """Show editable breakpoint rows seeded from the AI suggestion or defaults."""
+        if self.last_analysis_result is None:
+            self.set_analyze_status("Run an analysis first.", is_error=True)
+            return
+
+        self.clear_manual_rows()
+        analysis_type = self.last_analysis_result["analysis_type"]
+
+        if self.last_suggestion is not None:
+            seed_breakpoints = [
+                (suggested_class["threshold_upper"], suggested_class["label"])
+                for suggested_class in self.last_suggestion["classes"]]
+        else:
+            seed_breakpoints = self.default_breakpoints[analysis_type]
+
+        if analysis_type == "flood":
+            spinbox_minimum = -50.0
+            spinbox_maximum = 50.0
+            spinbox_step = 0.5
+        else:
+            spinbox_minimum = -1.0
+            spinbox_maximum = 1.0
+            spinbox_step = 0.05
+
+        for threshold_value, class_label in seed_breakpoints:
+            row_widget = QWidget()
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            threshold_spinbox = QDoubleSpinBox()
+            threshold_spinbox.setRange(spinbox_minimum, spinbox_maximum)
+            threshold_spinbox.setSingleStep(spinbox_step)
+            threshold_spinbox.setDecimals(3)
+            threshold_spinbox.setValue(float(threshold_value))
+            threshold_spinbox.setPrefix("<= ")
+            row_layout.addWidget(threshold_spinbox)
+            label_edit = QLineEdit(str(class_label))
+            row_layout.addWidget(label_edit, 1)
+            self.manual_threshold_spinboxes.append(threshold_spinbox)
+            self.manual_label_edits.append(label_edit)
+            self.manual_editor_layout.addWidget(row_widget)
+
+        self.manual_editor_container.setVisible(True)
+        self.analyze_apply_button.setVisible(True)
+
+    def apply_manual_classification(self):
+        """Apply the manually edited breakpoints as the classification."""
+        thresholds = [threshold_spinbox.value()
+                      for threshold_spinbox in self.manual_threshold_spinboxes]
+        labels = [label_edit.text().strip() or "class"
+                  for label_edit in self.manual_label_edits]
+        if thresholds != sorted(thresholds):
+            self.set_analyze_status(
+                "Breakpoints must be in ascending order.", is_error=True)
+            return
+        self.start_classification(thresholds, labels)
+
+    def start_classification(self, thresholds, labels):
+        """Classify the last analysis result with the chosen breakpoints.
+
+        Index results run through ClassifyWorker; flood results take the first
+        threshold as the dB drop and run through FloodMaskWorker.
+
+        :param thresholds: Ascending class upper bound values.
+        :type thresholds: list
+        :param labels: One label per threshold.
+        :type labels: list
+        """
+        if self.last_analysis_result is None:
+            self.set_analyze_status("Run an analysis first.", is_error=True)
+            return
+        if self.analysis_workers_busy():
+            self.set_analyze_status(
+                "An analysis step is already running. Please wait.", is_error=True)
+            return
+
+        analysis_type = self.last_analysis_result["analysis_type"]
+        self.last_applied_labels = labels
+        self.append_log(
+            "Applying classification (" + analysis_type + "): thresholds "
+            + str(thresholds) + " labels " + str(labels))
+        self.set_analyze_status("Classifying...", is_error=False)
+
+        if analysis_type == "flood":
+            mask_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            mask_output_path = os.path.join(
+                self.settings_manager.get_output_save_path(),
+                "flood_mask_" + mask_stamp + ".tif")
+            self.flood_mask_worker = FloodMaskWorker(
+                self.sar_flood,
+                self.last_analysis_result["before_db_path"],
+                self.last_analysis_result["after_db_path"],
+                thresholds[0],
+                mask_output_path)
+            self.flood_mask_worker.finished.connect(self.on_classification_finished)
+            self.flood_mask_worker.error.connect(self.on_classification_error)
+            self.flood_mask_worker.start()
+            return
+
+        result_path = self.last_analysis_result["output_path"]
+        classified_output_path = (
+            os.path.splitext(result_path)[0] + "_classified.tif")
+        self.classify_worker = ClassifyWorker(
+            self.analyzer, result_path, thresholds, labels, classified_output_path)
+        self.classify_worker.finished.connect(self.on_classification_finished)
+        self.classify_worker.error.connect(self.on_classification_error)
+        self.classify_worker.start()
+
+    def on_classification_finished(self, classified_path):
+        """Load and style the classified raster, then log the outcome.
+
+        :param classified_path: The classified GeoTIFF written by the worker.
+        :type classified_path: str
+        """
+        analysis_type = "ndvi"
+        if self.last_analysis_result is not None:
+            analysis_type = self.last_analysis_result["analysis_type"]
+
+        layer_name = os.path.splitext(os.path.basename(classified_path))[0]
+        try:
+            classified_layer = load_raster(classified_path, layer_name)
+            apply_classified_ramp(
+                classified_layer, self.last_applied_labels, analysis_type)
+            self.append_log("Loaded styled classified layer: " + layer_name)
+        except Exception as load_error:
+            self.append_log(
+                "Classified raster written but could not auto-load "
+                + layer_name + ": " + str(load_error))
+
+        self.set_analyze_status(
+            "Classification complete: " + classified_path, is_error=False)
+        self.append_log("Classification written: " + classified_path)
+
+    def on_classification_error(self, error_message):
+        """Surface a classification failure in the status label and Log tab.
+
+        :param error_message: The failure description from the worker.
+        :type error_message: str
+        """
+        self.set_analyze_status(error_message, is_error=True)
+
     def build_pipeline_tab(self):
         """Build the Pipeline tab: saved pipeline list plus scheduler generator.
 
@@ -595,22 +1258,6 @@ class GeoGenieDockPanel(QDockWidget):
         log_tab_layout.addWidget(clear_log_button)
 
         return log_tab_widget
-
-    def build_placeholder_tab(self, tab_title):
-        """Build an empty tab with a centered placeholder label.
-
-        :param tab_title: The name of the tab, shown in the placeholder text.
-        :type tab_title: str
-
-        :returns: A QWidget holding the centered placeholder label.
-        :rtype: QWidget
-        """
-        tab_widget = QWidget()
-        tab_layout = QVBoxLayout(tab_widget)
-        placeholder_label = QLabel(tab_title + " tab — coming soon")
-        placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        tab_layout.addWidget(placeholder_label)
-        return tab_widget
 
     def append_log(self, message):
         """Append a timestamped line to the Log tab.

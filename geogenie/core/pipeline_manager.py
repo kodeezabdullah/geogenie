@@ -151,14 +151,150 @@ class PipelineManager:
         except (TypeError, ValueError):
             return default_value
 
+    def build_analysis_section_lines(self, analysis_list, section_rule):
+        """Build the ANALYSIS section lines for a generated pipeline script.
+
+        When the plan's analysis list asks for ndvi or ndwi the section embeds
+        a real, self-contained gdal plus numpy implementation matching the
+        Analyzer module logic: it walks OUTPUT_DIR for Sentinel-2 JP2 bands
+        (both L1C IMG_DATA and L2A R10m structures) or Landsat Collection 2
+        Level 2 SR_B*.TIF bands, computes the normalised difference with a
+        division guard, and writes a Float32 GeoTIFF with -9999 nodata. Any
+        other requested analyses keep structured TODO comments.
+
+        :param analysis_list: The analysis names from the plan dictionary.
+        :type analysis_list: list
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the ANALYSIS section.
+        :rtype: list
+        """
+        analysis_names = [str(analysis_item) for analysis_item in analysis_list]
+        lowered_names = [analysis_name.lower() for analysis_name in analysis_names]
+        wants_ndvi = any("ndvi" in lowered_name for lowered_name in lowered_names)
+        wants_ndwi = any("ndwi" in lowered_name for lowered_name in lowered_names)
+
+        section_lines = [
+            section_rule,
+            "# ANALYSIS",
+            section_rule,
+        ]
+
+        if not wants_ndvi and not wants_ndwi:
+            section_lines.extend([
+                "# TODO: run analysis steps: "
+                + (", ".join(analysis_names) or "none requested") + ".",
+                "",
+            ])
+            return section_lines
+
+        section_lines.extend([
+            "import os",
+            "",
+            "import numpy",
+            "from osgeo import gdal",
+            "",
+            "requested_indices = []",
+        ])
+        if wants_ndvi:
+            section_lines.append(
+                "requested_indices.append((\"ndvi\", [\"B08\", \"SR_B5\"],"
+                " [\"B04\", \"SR_B4\"]))")
+        if wants_ndwi:
+            section_lines.append(
+                "requested_indices.append((\"ndwi\", [\"B03\", \"SR_B3\"],"
+                " [\"B08\", \"SR_B5\"]))")
+        section_lines.extend([
+            "",
+            "# Locate Sentinel-2 JP2 bands (L1C IMG_DATA or L2A R10m folders) and",
+            "# Landsat Collection 2 Level 2 surface reflectance bands under",
+            "# OUTPUT_DIR. The first product found wins for each band.",
+            "band_paths = {}",
+            "for walk_root, walk_directories, walk_file_names in os.walk(OUTPUT_DIR):",
+            "    normalized_root = walk_root.replace(\"\\\\\", \"/\").lower()",
+            "    for walk_file_name in walk_file_names:",
+            "        lower_file_name = walk_file_name.lower()",
+            "        full_file_path = os.path.join(walk_root, walk_file_name)",
+            "        if lower_file_name.endswith(\".jp2\") and \"/img_data\" in normalized_root:",
+            "            for sentinel_band in (\"B03\", \"B04\", \"B08\"):",
+            "                band_token = \"_\" + sentinel_band.lower()",
+            "                if (band_token + \".\" in lower_file_name",
+            "                        or band_token + \"_10m.\" in lower_file_name):",
+            "                    band_paths.setdefault(sentinel_band, full_file_path)",
+            "        if lower_file_name.endswith(\".tif\"):",
+            "            for landsat_band in (\"SR_B3\", \"SR_B4\", \"SR_B5\"):",
+            "                if lower_file_name.endswith(\"_\" + landsat_band.lower() + \".tif\"):",
+            "                    band_paths.setdefault(landsat_band, full_file_path)",
+            "",
+            "for index_name, first_band_options, second_band_options in requested_indices:",
+            "    first_band_path = \"\"",
+            "    for band_option in first_band_options:",
+            "        if band_option in band_paths:",
+            "            first_band_path = band_paths[band_option]",
+            "            break",
+            "    second_band_path = \"\"",
+            "    for band_option in second_band_options:",
+            "        if band_option in band_paths:",
+            "            second_band_path = band_paths[band_option]",
+            "            break",
+            "    if first_band_path == \"\" or second_band_path == \"\":",
+            "        print(\"Skipping \" + index_name + \": required bands not found under \"",
+            "              + OUTPUT_DIR + \". Download and extract a product first.\")",
+            "        continue",
+            "    first_dataset = gdal.Open(first_band_path)",
+            "    second_dataset = gdal.Open(second_band_path)",
+            "    if first_dataset is None or second_dataset is None:",
+            "        print(\"Skipping \" + index_name + \": GDAL could not open the bands.\")",
+            "        continue",
+            "    first_array = first_dataset.GetRasterBand(1).ReadAsArray().astype(numpy.float32)",
+            "    second_array = second_dataset.GetRasterBand(1).ReadAsArray().astype(numpy.float32)",
+            "    if first_array.shape != second_array.shape:",
+            "        print(\"Skipping \" + index_name + \": the band sizes differ.\")",
+            "        continue",
+            "    with numpy.errstate(divide=\"ignore\", invalid=\"ignore\"):",
+            "        index_array = (first_array - second_array) / (first_array + second_array)",
+            "    index_array[numpy.logical_not(numpy.isfinite(index_array))] = -9999.0",
+            "    index_output_path = os.path.join(",
+            "        OUTPUT_DIR, index_name + \"_\" + end_date.strftime(\"%Y%m%d\") + \".tif\")",
+            "    geotiff_driver = gdal.GetDriverByName(\"GTiff\")",
+            "    index_dataset = geotiff_driver.Create(",
+            "        index_output_path, first_dataset.RasterXSize, first_dataset.RasterYSize,",
+            "        1, gdal.GDT_Float32, options=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+            "    index_dataset.SetGeoTransform(first_dataset.GetGeoTransform())",
+            "    index_dataset.SetProjection(first_dataset.GetProjection())",
+            "    index_band = index_dataset.GetRasterBand(1)",
+            "    index_band.SetNoDataValue(-9999.0)",
+            "    index_band.WriteArray(index_array)",
+            "    index_band.FlushCache()",
+            "    index_dataset = None",
+            "    print(\"Wrote \" + index_name + \" raster: \" + index_output_path)",
+        ])
+
+        remaining_names = []
+        for analysis_name, lowered_name in zip(analysis_names, lowered_names):
+            if "ndvi" not in lowered_name and "ndwi" not in lowered_name:
+                remaining_names.append(analysis_name)
+        if remaining_names:
+            section_lines.extend([
+                "",
+                "# TODO: analysis steps not yet embedded in generated pipelines: "
+                + ", ".join(remaining_names) + ".",
+            ])
+
+        section_lines.append("")
+        return section_lines
+
     def generate_pipeline(self, plan_dictionary):
         """Write the pipeline script and context JSON for an approved plan.
 
         Both files land in the configured pipeline save path, which is created
         when missing. The script is a syntactically valid standalone PyQGIS
-        program: its PARAMETERS section is editable, dates are always computed
-        dynamically, and the workflow sections hold structured TODO comments
-        until Phases 4 to 6 fill in the real implementations.
+        program: its PARAMETERS section is editable and dates are always
+        computed dynamically. Since Phase 5 the ANALYSIS section embeds a real
+        NDVI/NDWI implementation when the plan asks for those indices; the
+        remaining workflow sections hold structured TODO comments until later
+        phases fill in the real implementations.
 
         :param plan_dictionary: The approved plan. The optional key
             original_prompt carries the user prompt into the context JSON.
@@ -267,12 +403,12 @@ class PipelineManager:
             "# TODO Phase 4: clip downloaded rasters to the AREA boundary with",
             "# gdalwarp.",
             "",
-            section_rule,
-            "# ANALYSIS",
-            section_rule,
-            "# TODO Phase 5: run analysis steps with gdal_calc: "
-            + (", ".join(str(item) for item in analysis_list) or "none requested") + ".",
-            "",
+        ]
+
+        script_lines.extend(
+            self.build_analysis_section_lines(analysis_list, section_rule))
+
+        script_lines.extend([
             section_rule,
             "# LAYOUT + EXPORT",
             section_rule,
@@ -280,10 +416,9 @@ class PipelineManager:
             + layout_template_relative_path + " and export: "
             + (", ".join(str(item) for item in export_list) or "none requested") + ".",
             "",
-            "print(\"GeoGenie pipeline " + pipeline_name
-            + " finished (Phase 3 placeholder run).\")",
+            "print(\"GeoGenie pipeline " + pipeline_name + " finished.\")",
             "",
-        ]
+        ])
 
         with open(pipeline_script_path, "w", encoding="utf-8") as script_file:
             script_file.write("\n".join(script_lines))
