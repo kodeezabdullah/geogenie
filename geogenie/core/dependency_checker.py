@@ -15,13 +15,19 @@
 """
 
 from qgis.PyQt.QtWidgets import (
+    QApplication,
     QDialog,
     QVBoxLayout,
+    QHBoxLayout,
     QLabel,
     QPlainTextEdit,
+    QPushButton,
     QDialogButtonBox,
 )
 from qgis.PyQt.QtGui import QFont
+
+from ..ui.theme import SPACE_SM, apply_theme
+from ..ui.icons import get_icon
 
 # Import name mapped to the pip package name used in the install command.
 # Some libraries import under a different name than the package on PyPI.
@@ -82,8 +88,10 @@ class DependencyDialog(QDialog):
         super(DependencyDialog, self).__init__(parent)
         self.setWindowTitle("GeoGenie — Missing Dependencies")
         self.setMinimumWidth(560)
+        tokens = apply_theme(self)
 
         dialog_layout = QVBoxLayout(self)
+        dialog_layout.setSpacing(SPACE_SM)
 
         heading_label = QLabel(
             "Some optional Python libraries are not installed. GeoGenie will "
@@ -99,10 +107,13 @@ class DependencyDialog(QDialog):
         instructions_label = QLabel(
             "Copy and run the command below in the OSGeo4W Shell (or the Python "
             "environment QGIS uses), then restart QGIS:")
+        instructions_label.setProperty("labelStyle", "caption")
         instructions_label.setWordWrap(True)
         dialog_layout.addWidget(instructions_label)
 
-        command_text_edit = QPlainTextEdit(build_pip_command(missing_package_names))
+        self.pip_command_text = build_pip_command(missing_package_names)
+        command_text_edit = QPlainTextEdit(self.pip_command_text)
+        command_text_edit.setObjectName("logView")
         command_text_edit.setReadOnly(True)
         monospace_font = QFont("Consolas")
         monospace_font.setStyleHint(QFont.StyleHint.Monospace)
@@ -110,6 +121,19 @@ class DependencyDialog(QDialog):
         command_text_edit.setFixedHeight(70)
         dialog_layout.addWidget(command_text_edit)
 
+        copy_row_layout = QHBoxLayout()
+        copy_row_layout.addStretch(1)
+        copy_button = QPushButton("Copy Command")
+        copy_button.setIcon(get_icon("copy", tokens["text_primary"]))
+        copy_button.setToolTip("Copy the pip install command to the clipboard")
+        copy_button.clicked.connect(self.copy_pip_command)
+        copy_row_layout.addWidget(copy_button)
+        dialog_layout.addLayout(copy_row_layout)
+
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         button_box.accepted.connect(self.accept)
         dialog_layout.addWidget(button_box)
+
+    def copy_pip_command(self):
+        """Copy the pip install command to the system clipboard."""
+        QApplication.clipboard().setText(self.pip_command_text)

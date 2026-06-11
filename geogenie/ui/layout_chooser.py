@@ -33,6 +33,9 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
 )
 from qgis.PyQt.QtXml import QDomDocument
+
+from .theme import apply_theme
+from .icons import get_icon
 from qgis.core import (
     QgsLayoutItemLabel,
     QgsLayoutPoint,
@@ -65,6 +68,7 @@ class LayoutChooser(QDialog):
         super(LayoutChooser, self).__init__(parent)
         self.setWindowTitle("Map layout needed")
         self.selected_choice = self.choice_cancel
+        tokens = apply_theme(self)
 
         dialog_layout = QVBoxLayout(self)
 
@@ -75,6 +79,8 @@ class LayoutChooser(QDialog):
         dialog_layout.addWidget(heading_label)
 
         self.ai_button = QPushButton("AI Auto Layout")
+        self.ai_button.setProperty("buttonStyle", "primary")
+        self.ai_button.setIcon(get_icon("layout", tokens["text_on_accent"]))
         self.ai_button.setMinimumHeight(56)
         self.ai_button.setToolTip(
             "GeoGenie builds a complete map layout (title, legend, scale "
@@ -83,6 +89,7 @@ class LayoutChooser(QDialog):
         dialog_layout.addWidget(self.ai_button)
 
         self.manual_button = QPushButton("Manual Setup")
+        self.manual_button.setIcon(get_icon("edit", tokens["text_primary"]))
         self.manual_button.setMinimumHeight(56)
         self.manual_button.setToolTip(
             "Opens the QGIS Layout Designer so you arrange the layout "
@@ -130,6 +137,7 @@ class LayoutPreviewDialog(QDialog):
         super(LayoutPreviewDialog, self).__init__(parent)
         self.setWindowTitle("Layout preview: " + str(pipeline_name))
         self.regenerate_requested = False
+        tokens = apply_theme(self)
 
         dialog_layout = QVBoxLayout(self)
 
@@ -152,11 +160,14 @@ class LayoutPreviewDialog(QDialog):
         button_row_layout = QHBoxLayout()
         button_row_layout.addStretch(1)
         regenerate_button = QPushButton("Regenerate")
+        regenerate_button.setIcon(get_icon("refresh", tokens["text_primary"]))
         regenerate_button.setToolTip(
             "Rebuild the template with a different arrangement")
         regenerate_button.clicked.connect(self.request_regenerate)
         button_row_layout.addWidget(regenerate_button)
         looks_good_button = QPushButton("Looks Good")
+        looks_good_button.setProperty("buttonStyle", "primary")
+        looks_good_button.setIcon(get_icon("check", tokens["text_on_accent"]))
         looks_good_button.setDefault(True)
         looks_good_button.clicked.connect(self.accept)
         button_row_layout.addWidget(looks_good_button)

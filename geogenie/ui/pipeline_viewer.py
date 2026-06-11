@@ -24,6 +24,8 @@ from qgis.PyQt.QtWidgets import (
     QPushButton,
 )
 
+from .theme import apply_theme
+
 
 class PipelineViewerDialog(QDialog):
     """Display pipeline source code read-only in a monospace dark view."""
@@ -39,6 +41,7 @@ class PipelineViewerDialog(QDialog):
         super(PipelineViewerDialog, self).__init__(parent)
         self.setWindowTitle("Pipeline code: " + str(pipeline_name))
         self.resize(760, 540)
+        apply_theme(self)
 
         dialog_layout = QVBoxLayout(self)
 

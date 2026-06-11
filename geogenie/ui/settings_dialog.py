@@ -29,6 +29,8 @@ from qgis.PyQt.QtWidgets import (
     QFileDialog,
 )
 
+from .theme import SPACE_SM, apply_theme
+from .icons import get_icon
 from ..core.settings_manager import SettingsManager
 
 
@@ -56,7 +58,13 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("GeoGenie Settings")
         self.setMinimumWidth(520)
 
+        # Applied defensively: when the dialog is parented to the dock it
+        # already inherits the stylesheet, but this keeps it styled even if
+        # opened standalone.
+        self.tokens = apply_theme(self)
+
         dialog_layout = QVBoxLayout(self)
+        dialog_layout.setSpacing(SPACE_SM)
 
         dialog_layout.addWidget(self.build_ai_group())
         dialog_layout.addWidget(self.build_copernicus_group())
@@ -77,6 +85,9 @@ class SettingsDialog(QDialog):
 
         button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_button = button_box.button(QDialogButtonBox.StandardButton.Save)
+        save_button.setProperty("buttonStyle", "primary")
+        save_button.setIcon(get_icon("check", self.tokens["text_on_accent"]))
         button_box.accepted.connect(self.save_settings)
         button_box.rejected.connect(self.reject)
         dialog_layout.addWidget(button_box)
@@ -86,6 +97,29 @@ class SettingsDialog(QDialog):
         if focus_api_key:
             self.openrouter_api_key_edit.setFocus()
 
+    def add_password_visibility_toggle(self, password_edit):
+        """Add a show/hide eye toggle inside a password field.
+
+        :param password_edit: The QLineEdit in password echo mode.
+        :type password_edit: QLineEdit
+        """
+        toggle_action = password_edit.addAction(
+            get_icon("view", self.tokens["text_secondary"]),
+            QLineEdit.ActionPosition.TrailingPosition)
+        toggle_action.setToolTip("Show or hide this value")
+
+        def toggle_visibility():
+            if password_edit.echoMode() == QLineEdit.EchoMode.Password:
+                password_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+                toggle_action.setIcon(
+                    get_icon("view-off", self.tokens["text_secondary"]))
+            else:
+                password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+                toggle_action.setIcon(
+                    get_icon("view", self.tokens["text_secondary"]))
+
+        toggle_action.triggered.connect(toggle_visibility)
+
     def build_ai_group(self):
         """Build the AI group box holding the OpenRouter API key field."""
         ai_group_box = QGroupBox("AI")
@@ -94,9 +128,11 @@ class SettingsDialog(QDialog):
         self.openrouter_api_key_edit = QLineEdit()
         self.openrouter_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.openrouter_api_key_edit.setPlaceholderText("sk-or-...")
+        self.add_password_visibility_toggle(self.openrouter_api_key_edit)
         ai_form_layout.addRow("OpenRouter API key", self.openrouter_api_key_edit)
 
         api_key_note_label = QLabel("Get a free key at openrouter.ai")
+        api_key_note_label.setProperty("labelStyle", "caption")
         ai_form_layout.addRow("", api_key_note_label)
 
         return ai_group_box
@@ -116,6 +152,7 @@ class SettingsDialog(QDialog):
 
         self.copernicus_password_edit = QLineEdit()
         self.copernicus_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.add_password_visibility_toggle(self.copernicus_password_edit)
         copernicus_form_layout.addRow("Password", self.copernicus_password_edit)
 
         return copernicus_group_box
@@ -130,6 +167,7 @@ class SettingsDialog(QDialog):
 
         self.usgs_password_edit = QLineEdit()
         self.usgs_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.add_password_visibility_toggle(self.usgs_password_edit)
         usgs_form_layout.addRow("Password", self.usgs_password_edit)
 
         return usgs_group_box
@@ -143,6 +181,8 @@ class SettingsDialog(QDialog):
         self.pipeline_save_path_edit = QLineEdit()
         pipeline_path_row_layout.addWidget(self.pipeline_save_path_edit)
         pipeline_browse_button = QPushButton("Browse…")
+        pipeline_browse_button.setIcon(
+            get_icon("folder-open", self.tokens["text_primary"]))
         pipeline_browse_button.clicked.connect(self.browse_pipeline_save_path)
         pipeline_path_row_layout.addWidget(pipeline_browse_button)
         paths_form_layout.addRow("Pipeline save path", pipeline_path_row_layout)
@@ -151,6 +191,8 @@ class SettingsDialog(QDialog):
         self.output_save_path_edit = QLineEdit()
         output_path_row_layout.addWidget(self.output_save_path_edit)
         output_browse_button = QPushButton("Browse…")
+        output_browse_button.setIcon(
+            get_icon("folder-open", self.tokens["text_primary"]))
         output_browse_button.clicked.connect(self.browse_output_save_path)
         output_path_row_layout.addWidget(output_browse_button)
         paths_form_layout.addRow("Output save path", output_path_row_layout)

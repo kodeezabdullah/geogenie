@@ -207,6 +207,7 @@ class PipelineManager:
             section_rule,
             "# ANALYSIS",
             section_rule,
+            "print(\"GEOGENIE_PROGRESS 85 Running analysis\")",
         ]
 
         if not wants_ndvi and not wants_ndwi:
@@ -345,6 +346,7 @@ class PipelineManager:
             section_rule,
             "# LAYOUT + EXPORT",
             section_rule,
+            "print(\"GEOGENIE_PROGRESS 95 Building map layout and exports\")",
         ]
 
         if not wants_pdf and not wants_png:
@@ -562,6 +564,7 @@ class PipelineManager:
             section_rule,
             "# HEALTH CHECK",
             section_rule,
+            "print(\"GEOGENIE_PROGRESS 5 Health check\")",
             "# TODO Phase 4: confirm credentials, free disk space, internet",
             "# connectivity, and that BASE_DIR and OUTPUT_DIR exist before any",
             "# download begins.",
@@ -569,6 +572,8 @@ class PipelineManager:
             section_rule,
             "# DOWNLOAD",
             section_rule,
+            "# Download progress occupies the 10 to 60 percent range.",
+            "print(\"GEOGENIE_PROGRESS 10 Downloading scenes\")",
             "# TODO Phase 4: download " + source_name + " scenes covering AREA",
             "# between start_date and end_date with cloud cover at or below",
             "# CLOUD_MAX, saving into OUTPUT_DIR.",
@@ -576,18 +581,21 @@ class PipelineManager:
             section_rule,
             "# LOAD LAYERS",
             section_rule,
+            "print(\"GEOGENIE_PROGRESS 65 Loading layers\")",
             "# TODO Phase 4: load the downloaded scenes into the QGIS project as",
             "# raster layers.",
             "",
             section_rule,
             "# FETCH OSM",
             section_rule,
+            "print(\"GEOGENIE_PROGRESS 70 Fetching OSM layers\")",
             "# TODO Phase 4: pull OSM layers for AREA via osmnx: "
             + (", ".join(str(item) for item in osm_layers_list) or "none requested") + ".",
             "",
             section_rule,
             "# CLIP",
             section_rule,
+            "print(\"GEOGENIE_PROGRESS 75 Clipping rasters\")",
             "# TODO Phase 4: clip downloaded rasters to the AREA boundary with",
             "# gdalwarp.",
             "",
@@ -601,6 +609,7 @@ class PipelineManager:
                 export_list, pipeline_name, section_rule))
 
         script_lines.extend([
+            "print(\"GEOGENIE_PROGRESS 100 Complete\")",
             "print(\"GeoGenie pipeline " + pipeline_name + " finished.\")",
             "",
         ])
@@ -1036,9 +1045,15 @@ class PipelineRunWorker(QThread):
     The QGIS main thread stays responsive while the subprocess runs. Output
     lines stream through the output_line signal as they arrive, run_completed
     delivers the exit code, and run_failed delivers any exception text.
+    Generated pipelines print "GEOGENIE_PROGRESS <percent> <stage>" markers at
+    section boundaries; those lines are parsed into the progress signal and
+    re-emitted on output_line as the stage text alone, never the raw marker.
     """
 
+    progress_marker_prefix = "GEOGENIE_PROGRESS "
+
     output_line = pyqtSignal(str)
+    progress = pyqtSignal(int, str)
     run_completed = pyqtSignal(int)
     run_failed = pyqtSignal(str)
 
@@ -1058,11 +1073,37 @@ class PipelineRunWorker(QThread):
         else:
             self.pipeline_manager = pipeline_manager
 
+    def handle_output_line(self, output_text):
+        """Route one subprocess line to the progress or output_line signal.
+
+        Lines starting with the progress marker prefix are split into a
+        percent and a stage description; the percent and stage go out on the
+        progress signal and the stage text alone goes to the log. A marker
+        line whose percent does not parse falls through to the log unchanged.
+
+        :param output_text: One stripped line of subprocess output.
+        :type output_text: str
+        """
+        if output_text.startswith(self.progress_marker_prefix):
+            marker_body = output_text[len(self.progress_marker_prefix):]
+            percent_text, separator, stage_text = marker_body.partition(" ")
+            try:
+                percent_value = int(percent_text)
+            except ValueError:
+                self.output_line.emit(output_text)
+                return
+            stage_text = stage_text.strip()
+            self.progress.emit(percent_value, stage_text)
+            if stage_text:
+                self.output_line.emit(stage_text)
+            return
+        self.output_line.emit(output_text)
+
     def run(self):
         """Run the pipeline and emit either run_completed or run_failed."""
         try:
             exit_code = self.pipeline_manager.run_pipeline(
-                self.pipeline_name, line_callback=self.output_line.emit)
+                self.pipeline_name, line_callback=self.handle_output_line)
             self.run_completed.emit(exit_code)
         except Exception as run_error:
             self.run_failed.emit(str(run_error))

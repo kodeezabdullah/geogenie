@@ -34,13 +34,14 @@
  redirects out-of-scope requests to the Chat tab with the message pre-filled.
 """
 
+import html
 import json
 import os
 import tempfile
 from datetime import datetime, timedelta
 from functools import partial
 
-from qgis.PyQt.QtCore import Qt, pyqtSignal, QTime, QDate, QTimer
+from qgis.PyQt.QtCore import Qt, pyqtSignal, QSize, QTime, QDate, QTimer
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QWidget,
@@ -66,8 +67,18 @@ from qgis.PyQt.QtWidgets import (
     QFileDialog,
     QFrame,
 )
+from qgis.PyQt.QtGui import QFont, QFontDatabase
 from qgis.core import QgsProject, QgsRasterLayer
 
+from .theme import (
+    SPACE_LG,
+    SPACE_MD,
+    SPACE_SM,
+    SPACE_XS,
+    apply_theme,
+    apply_wordmark_gradient,
+)
+from .icons import ICON_SIZE_BUTTON, ICON_SIZE_INLINE, get_icon, get_pixmap
 from .settings_dialog import SettingsDialog
 from .approval_card import ApprovalCard
 from .chat_widget import ChatWidget
@@ -196,6 +207,11 @@ class GeoGenieDockPanel(QDockWidget):
         self.setWindowTitle("GeoGenie")
         self.setObjectName("GeoGenieDockPanel")
 
+        # Apply the GeoGenie design system once, before any child widget is
+        # built, so every tab, card, and dialog parented to the dock inherits
+        # it. The token set matches the detected QGIS dark or light theme.
+        self.tokens = apply_theme(self)
+
         self.chat_worker = None
         self.approval_card = None
         self.conversation_messages = []
@@ -256,12 +272,30 @@ class GeoGenieDockPanel(QDockWidget):
 
         container_widget = QWidget()
         container_layout = QVBoxLayout(container_widget)
-        container_layout.setContentsMargins(4, 4, 4, 4)
+        container_layout.setContentsMargins(
+            SPACE_SM, SPACE_SM, SPACE_SM, SPACE_SM)
+        container_layout.setSpacing(SPACE_XS)
 
         top_row_layout = QHBoxLayout()
+        top_row_layout.setSpacing(SPACE_SM)
+        brand_icon_label = QLabel()
+        brand_icon_label.setPixmap(
+            get_pixmap("genie-lamp", self.tokens["accent"], ICON_SIZE_BUTTON))
+        top_row_layout.addWidget(brand_icon_label)
+        wordmark_label = QLabel("GeoGenie")
+        wordmark_label.setObjectName("geogenieWordmark")
+        apply_wordmark_gradient(wordmark_label, self.tokens)
+        top_row_layout.addWidget(wordmark_label)
+        version_label = QLabel("v1.0.0")
+        version_label.setObjectName("geogenieVersion")
+        top_row_layout.addWidget(
+            version_label, 0, Qt.AlignmentFlag.AlignBottom)
         top_row_layout.addStretch(1)
         self.settings_button = QToolButton()
-        self.settings_button.setText("⚙")
+        self.settings_button.setIcon(
+            get_icon("gear", self.tokens["text_secondary"]))
+        self.settings_button.setIconSize(
+            QSize(ICON_SIZE_BUTTON, ICON_SIZE_BUTTON))
         self.settings_button.setToolTip("GeoGenie Settings")
         self.settings_button.clicked.connect(self.open_settings_dialog)
         top_row_layout.addWidget(self.settings_button)
@@ -300,10 +334,15 @@ class GeoGenieDockPanel(QDockWidget):
         return chat_tab_widget
 
     def initialize_chat_conversation(self):
-        """Open the chat with onboarding on first run, or a greeting after."""
-        if self.settings_manager.get_onboarded():
-            self.chat_widget.add_assistant_message(self.chat_greeting_text)
-        else:
+        """Open the chat with onboarding on first run, or the empty state after.
+
+        Once onboarded, a fresh chat shows the ChatWidget's built-in empty
+        state (brand mark, headline, example prompt chips) instead of a
+        greeting bubble; the chips cover the same guidance the old greeting
+        text gave. Conversation history is unaffected either way because the
+        greeting was never part of it.
+        """
+        if not self.settings_manager.get_onboarded():
             self.start_onboarding()
 
     def start_onboarding(self):
@@ -335,20 +374,26 @@ class GeoGenieDockPanel(QDockWidget):
         :rtype: QFrame
         """
         card_frame = QFrame()
-        card_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        card_frame.setProperty("geogenieCard", True)
+        card_frame.setProperty("cardAccent", "accent")
         card_layout = QVBoxLayout(card_frame)
+        card_layout.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        card_layout.setSpacing(SPACE_SM)
         message_label = QLabel(message_text)
         message_label.setWordWrap(True)
         card_layout.addWidget(message_label)
 
         button_row_layout = QHBoxLayout()
+        button_row_layout.addStretch(1)
         self.onboarding_step_buttons = []
-        for button_label, button_callback in button_definitions:
+        for button_index, button_definition in enumerate(button_definitions):
+            button_label, button_callback = button_definition
             action_button = QPushButton(button_label)
+            if button_index == 0:
+                action_button.setProperty("buttonStyle", "primary")
             action_button.clicked.connect(button_callback)
             button_row_layout.addWidget(action_button)
             self.onboarding_step_buttons.append(action_button)
-        button_row_layout.addStretch(1)
         card_layout.addLayout(button_row_layout)
 
         return card_frame
@@ -653,9 +698,11 @@ class GeoGenieDockPanel(QDockWidget):
         """
         content_widget.setVisible(expanded)
         if expanded:
-            toggle_button.setArrowType(Qt.ArrowType.DownArrow)
+            toggle_button.setIcon(
+                get_icon("chevron-down", self.tokens["text_secondary"]))
         else:
-            toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+            toggle_button.setIcon(
+                get_icon("chevron-right", self.tokens["text_secondary"]))
 
     def build_scoped_action_card(self, message_text, button_definitions):
         """Build a chat card with a message and inline buttons for a scoped chat.
@@ -672,18 +719,24 @@ class GeoGenieDockPanel(QDockWidget):
         :rtype: QFrame
         """
         card_frame = QFrame()
-        card_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        card_frame.setProperty("geogenieCard", True)
+        card_frame.setProperty("cardAccent", "accent")
         card_layout = QVBoxLayout(card_frame)
+        card_layout.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        card_layout.setSpacing(SPACE_SM)
         message_label = QLabel(message_text)
         message_label.setWordWrap(True)
         card_layout.addWidget(message_label)
 
         button_row_layout = QHBoxLayout()
-        for button_label, button_callback in button_definitions:
+        button_row_layout.addStretch(1)
+        for button_index, button_definition in enumerate(button_definitions):
+            button_label, button_callback = button_definition
             action_button = QPushButton(button_label)
+            if button_index == 0:
+                action_button.setProperty("buttonStyle", "primary")
             action_button.clicked.connect(button_callback)
             button_row_layout.addWidget(action_button)
-        button_row_layout.addStretch(1)
         card_layout.addLayout(button_row_layout)
 
         return card_frame
@@ -1365,10 +1418,14 @@ class GeoGenieDockPanel(QDockWidget):
         fetch_tab_layout.addWidget(self.fetch_chat_widget, 1)
 
         self.fetch_manual_toggle_button = QToolButton()
+        self.fetch_manual_toggle_button.setObjectName("manualToggle")
         self.fetch_manual_toggle_button.setText("Manual controls")
         self.fetch_manual_toggle_button.setCheckable(True)
         self.fetch_manual_toggle_button.setChecked(False)
-        self.fetch_manual_toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.fetch_manual_toggle_button.setIcon(
+            get_icon("chevron-right", self.tokens["text_secondary"]))
+        self.fetch_manual_toggle_button.setIconSize(
+            QSize(ICON_SIZE_INLINE, ICON_SIZE_INLINE))
         self.fetch_manual_toggle_button.setToolButtonStyle(
             Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         fetch_tab_layout.addWidget(self.fetch_manual_toggle_button)
@@ -1418,6 +1475,9 @@ class GeoGenieDockPanel(QDockWidget):
         manual_section_layout.addLayout(search_form_layout)
 
         self.fetch_search_button = QPushButton("Search Scenes")
+        self.fetch_search_button.setProperty("buttonStyle", "primary")
+        self.fetch_search_button.setIcon(
+            get_icon("search", self.tokens["text_on_accent"]))
         self.fetch_search_button.clicked.connect(self.start_scene_search)
         manual_section_layout.addWidget(self.fetch_search_button)
 
@@ -1439,6 +1499,9 @@ class GeoGenieDockPanel(QDockWidget):
         manual_section_layout.addWidget(self.fetch_overall_progress_bar)
 
         self.fetch_download_button = QPushButton("Download Selected")
+        self.fetch_download_button.setProperty("buttonStyle", "primary")
+        self.fetch_download_button.setIcon(
+            get_icon("download", self.tokens["text_on_accent"]))
         self.fetch_download_button.clicked.connect(self.start_scene_download)
         self.fetch_download_button.setEnabled(False)
         manual_section_layout.addWidget(self.fetch_download_button)
@@ -1454,7 +1517,8 @@ class GeoGenieDockPanel(QDockWidget):
         :type is_error: bool
         """
         if is_error:
-            self.fetch_status_label.setStyleSheet("color: red;")
+            self.fetch_status_label.setStyleSheet(
+                "color: " + self.tokens["error"] + ";")
             self.append_log("Error: " + message)
         else:
             self.fetch_status_label.setStyleSheet("")
@@ -1538,11 +1602,13 @@ class GeoGenieDockPanel(QDockWidget):
 
         for scene_index, scene in enumerate(found_scenes):
             row_frame = QFrame()
-            row_frame.setFrameShape(QFrame.Shape.StyledPanel)
+            row_frame.setObjectName("sceneRow")
             row_layout = QVBoxLayout(row_frame)
-            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setContentsMargins(SPACE_MD, SPACE_SM, SPACE_MD, SPACE_SM)
+            row_layout.setSpacing(SPACE_XS)
 
             top_row_layout = QHBoxLayout()
+            top_row_layout.setSpacing(SPACE_SM)
             scene_checkbox = QCheckBox()
             top_row_layout.addWidget(scene_checkbox)
 
@@ -1552,11 +1618,19 @@ class GeoGenieDockPanel(QDockWidget):
             size_text = "unknown size"
             if scene.get("size_mb") is not None:
                 size_text = str(round(float(scene["size_mb"]), 1)) + " MB"
-            scene_label = QLabel(
+            scene_text_layout = QVBoxLayout()
+            scene_text_layout.setSpacing(0)
+            scene_title_label = QLabel(
                 scene.get("date", "no date") + "  |  cloud: " + cloud_text
-                + "  |  " + size_text + "\n" + str(scene.get("id", "")))
-            scene_label.setWordWrap(True)
-            top_row_layout.addWidget(scene_label, 1)
+                + "  |  " + size_text)
+            scene_title_label.setObjectName("pipelineName")
+            scene_title_label.setWordWrap(True)
+            scene_text_layout.addWidget(scene_title_label)
+            scene_id_label = QLabel(str(scene.get("id", "")))
+            scene_id_label.setProperty("labelStyle", "caption")
+            scene_id_label.setWordWrap(True)
+            scene_text_layout.addWidget(scene_id_label)
+            top_row_layout.addLayout(scene_text_layout, 1)
             row_layout.addLayout(top_row_layout)
 
             scene_progress_bar = QProgressBar()
@@ -1735,10 +1809,14 @@ class GeoGenieDockPanel(QDockWidget):
         analyze_tab_layout.addWidget(self.analyze_chat_widget, 1)
 
         self.analyze_manual_toggle_button = QToolButton()
+        self.analyze_manual_toggle_button.setObjectName("manualToggle")
         self.analyze_manual_toggle_button.setText("Manual controls")
         self.analyze_manual_toggle_button.setCheckable(True)
         self.analyze_manual_toggle_button.setChecked(False)
-        self.analyze_manual_toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.analyze_manual_toggle_button.setIcon(
+            get_icon("chevron-right", self.tokens["text_secondary"]))
+        self.analyze_manual_toggle_button.setIconSize(
+            QSize(ICON_SIZE_INLINE, ICON_SIZE_INLINE))
         self.analyze_manual_toggle_button.setToolButtonStyle(
             Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         analyze_tab_layout.addWidget(self.analyze_manual_toggle_button)
@@ -1760,11 +1838,17 @@ class GeoGenieDockPanel(QDockWidget):
         input_row_layout.setContentsMargins(0, 0, 0, 0)
         self.analyze_input_combo = QComboBox()
         input_row_layout.addWidget(self.analyze_input_combo, 1)
-        analyze_refresh_button = QPushButton("Refresh")
+        analyze_refresh_button = QToolButton()
+        analyze_refresh_button.setIcon(
+            get_icon("refresh", self.tokens["text_primary"]))
+        analyze_refresh_button.setIconSize(
+            QSize(ICON_SIZE_INLINE, ICON_SIZE_INLINE))
         analyze_refresh_button.setToolTip("Re-read the project raster layers")
         analyze_refresh_button.clicked.connect(self.populate_analyze_layer_combos)
         input_row_layout.addWidget(analyze_refresh_button)
         analyze_input_browse_button = QPushButton("Browse...")
+        analyze_input_browse_button.setIcon(
+            get_icon("folder-open", self.tokens["text_primary"]))
         analyze_input_browse_button.clicked.connect(self.browse_analyze_input)
         input_row_layout.addWidget(analyze_input_browse_button)
         input_form_layout.addRow("Input:", input_row_widget)
@@ -1788,6 +1872,8 @@ class GeoGenieDockPanel(QDockWidget):
         self.analyze_before_combo = QComboBox()
         before_row_layout.addWidget(self.analyze_before_combo, 1)
         analyze_before_browse_button = QPushButton("Browse...")
+        analyze_before_browse_button.setIcon(
+            get_icon("folder-open", self.tokens["text_primary"]))
         analyze_before_browse_button.clicked.connect(self.browse_analyze_before)
         before_row_layout.addWidget(analyze_before_browse_button)
         self.analyze_before_row = before_row_widget
@@ -1796,6 +1882,9 @@ class GeoGenieDockPanel(QDockWidget):
         manual_section_layout.addLayout(input_form_layout)
 
         self.analyze_run_button = QPushButton("Run Analysis")
+        self.analyze_run_button.setProperty("buttonStyle", "primary")
+        self.analyze_run_button.setIcon(
+            get_icon("run", self.tokens["text_on_accent"]))
         self.analyze_run_button.clicked.connect(self.run_analysis)
         manual_section_layout.addWidget(self.analyze_run_button)
 
@@ -1831,10 +1920,15 @@ class GeoGenieDockPanel(QDockWidget):
         self.analyze_ai_suggest_button.clicked.connect(self.start_ai_suggestion)
         classify_button_row_layout.addWidget(self.analyze_ai_suggest_button)
         self.analyze_use_ai_button = QPushButton("Use AI Values")
+        self.analyze_use_ai_button.setProperty("buttonStyle", "primary")
+        self.analyze_use_ai_button.setIcon(
+            get_icon("check", self.tokens["text_on_accent"]))
         self.analyze_use_ai_button.clicked.connect(self.use_ai_values)
         self.analyze_use_ai_button.setVisible(False)
         classify_button_row_layout.addWidget(self.analyze_use_ai_button)
         self.analyze_manual_button = QPushButton("Set Manually")
+        self.analyze_manual_button.setIcon(
+            get_icon("edit", self.tokens["text_primary"]))
         self.analyze_manual_button.clicked.connect(self.enter_manual_mode)
         classify_button_row_layout.addWidget(self.analyze_manual_button)
         classify_button_row_layout.addStretch(1)
@@ -1847,6 +1941,9 @@ class GeoGenieDockPanel(QDockWidget):
         classify_group_layout.addWidget(self.manual_editor_container)
 
         self.analyze_apply_button = QPushButton("Apply Classification")
+        self.analyze_apply_button.setProperty("buttonStyle", "primary")
+        self.analyze_apply_button.setIcon(
+            get_icon("check", self.tokens["text_on_accent"]))
         self.analyze_apply_button.clicked.connect(self.apply_manual_classification)
         self.analyze_apply_button.setVisible(False)
         classify_group_layout.addWidget(self.analyze_apply_button)
@@ -1872,7 +1969,8 @@ class GeoGenieDockPanel(QDockWidget):
         :type is_error: bool
         """
         if is_error:
-            self.analyze_status_label.setStyleSheet("color: red;")
+            self.analyze_status_label.setStyleSheet(
+                "color: " + self.tokens["error"] + ";")
             self.append_log("Error: " + message)
         else:
             self.analyze_status_label.setStyleSheet("")
@@ -2383,10 +2481,15 @@ class GeoGenieDockPanel(QDockWidget):
         pipeline_tab_layout.addWidget(self.pipeline_chat_widget, 1)
 
         list_heading_layout = QHBoxLayout()
-        list_heading_label = QLabel("Saved pipelines:")
+        list_heading_label = QLabel("Saved pipelines")
+        list_heading_label.setObjectName("pipelineName")
         list_heading_layout.addWidget(list_heading_label)
         list_heading_layout.addStretch(1)
-        refresh_button = QPushButton("Refresh")
+        refresh_button = QToolButton()
+        refresh_button.setIcon(
+            get_icon("refresh", self.tokens["text_secondary"]))
+        refresh_button.setIconSize(QSize(ICON_SIZE_INLINE, ICON_SIZE_INLINE))
+        refresh_button.setToolTip("Refresh the saved pipeline list")
         refresh_button.clicked.connect(self.refresh_pipeline_list)
         list_heading_layout.addWidget(refresh_button)
         pipeline_tab_layout.addLayout(list_heading_layout)
@@ -2409,6 +2512,7 @@ class GeoGenieDockPanel(QDockWidget):
         self.pipeline_run_progress_bar.setMaximumWidth(160)
         pipeline_run_status_layout.addWidget(self.pipeline_run_progress_bar)
         self.pipeline_run_elapsed_label = QLabel("")
+        self.pipeline_run_elapsed_label.setProperty("labelStyle", "caption")
         pipeline_run_status_layout.addWidget(self.pipeline_run_elapsed_label)
         self.pipeline_run_status_widget.setVisible(False)
         pipeline_tab_layout.addWidget(self.pipeline_run_status_widget)
@@ -2438,6 +2542,8 @@ class GeoGenieDockPanel(QDockWidget):
         scheduler_form_layout.addRow("Time:", self.scheduler_time_edit)
 
         generate_scheduler_button = QPushButton("Generate Scheduler Script")
+        generate_scheduler_button.setIcon(
+            get_icon("schedule", self.tokens["text_primary"]))
         generate_scheduler_button.clicked.connect(self.generate_scheduler_script)
         scheduler_form_layout.addRow(generate_scheduler_button)
 
@@ -2459,10 +2565,7 @@ class GeoGenieDockPanel(QDockWidget):
         """
         log_tab_widget = QWidget()
         log_tab_layout = QVBoxLayout(log_tab_widget)
-
-        self.log_text_edit = QPlainTextEdit()
-        self.log_text_edit.setReadOnly(True)
-        log_tab_layout.addWidget(self.log_text_edit, 1)
+        log_tab_layout.setSpacing(SPACE_SM)
 
         log_controls_layout = QHBoxLayout()
         self.log_follow_checkbox = QCheckBox("Follow")
@@ -2472,11 +2575,43 @@ class GeoGenieDockPanel(QDockWidget):
         log_controls_layout.addWidget(self.log_follow_checkbox)
         log_controls_layout.addStretch(1)
         clear_log_button = QPushButton("Clear Log")
+        clear_log_button.setIcon(
+            get_icon("delete", self.tokens["text_primary"]))
         clear_log_button.clicked.connect(self.clear_log)
         log_controls_layout.addWidget(clear_log_button)
         log_tab_layout.addLayout(log_controls_layout)
 
+        self.log_text_edit = QPlainTextEdit()
+        self.log_text_edit.setObjectName("logView")
+        self.log_text_edit.setReadOnly(True)
+        log_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        log_font.setStyleHint(QFont.StyleHint.Monospace)
+        self.log_text_edit.setFont(log_font)
+        log_tab_layout.addWidget(self.log_text_edit, 1)
+
         return log_tab_widget
+
+    def log_line_color(self, message):
+        """Pick the display color for a log line by simple keyword detection.
+
+        :param message: The log message without its timestamp.
+        :type message: str
+
+        :returns: A hex color, or None for the default log text color.
+        :rtype: str
+        """
+        lowered_message = message.lower()
+        for error_keyword in ("error", "failed", "could not", "missing"):
+            if error_keyword in lowered_message:
+                return self.tokens["error"]
+        for warning_keyword in ("warning", "skipped", "cancelled"):
+            if warning_keyword in lowered_message:
+                return self.tokens["warning"]
+        for success_keyword in ("success", "finished", "complete", "saved",
+                                "downloaded", "approved", "written", "loaded"):
+            if success_keyword in lowered_message:
+                return self.tokens["success"]
+        return None
 
     def append_log(self, message):
         """Append a timestamped line to the Log tab.
@@ -2489,7 +2624,15 @@ class GeoGenieDockPanel(QDockWidget):
         :type message: str
         """
         timestamp_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.log_text_edit.appendPlainText("[" + timestamp_text + "] " + message)
+        line_color = self.log_line_color(message)
+        escaped_line = html.escape("[" + timestamp_text + "] " + message)
+        escaped_line = escaped_line.replace("\n", "<br/>")
+        if line_color is None:
+            self.log_text_edit.appendHtml(escaped_line)
+        else:
+            self.log_text_edit.appendHtml(
+                '<span style="color:' + line_color + ';">'
+                + escaped_line + "</span>")
         if self.log_follow_checkbox.isChecked():
             log_scroll_bar = self.log_text_edit.verticalScrollBar()
             log_scroll_bar.setValue(log_scroll_bar.maximum())
@@ -2682,6 +2825,7 @@ class GeoGenieDockPanel(QDockWidget):
 
         if not pipeline_entries:
             empty_label = QLabel("No saved pipelines yet. Approve a plan in the Chat tab.")
+            empty_label.setProperty("labelStyle", "caption")
             empty_label.setWordWrap(True)
             self.pipeline_list_layout.insertWidget(0, empty_label)
             return
@@ -2691,9 +2835,10 @@ class GeoGenieDockPanel(QDockWidget):
             self.scheduler_pipeline_combo.addItem(pipeline_name)
 
             row_frame = QFrame()
-            row_frame.setFrameShape(QFrame.Shape.StyledPanel)
+            row_frame.setObjectName("pipelineRow")
             row_layout = QHBoxLayout(row_frame)
-            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setContentsMargins(SPACE_MD, SPACE_SM, SPACE_SM, SPACE_SM)
+            row_layout.setSpacing(SPACE_XS)
 
             created_at_text = str(pipeline_entry.get("created_at", ""))[:19]
             last_run_value = pipeline_entry.get("last_run")
@@ -2704,13 +2849,25 @@ class GeoGenieDockPanel(QDockWidget):
                     last_run_text = last_run_text + " (" + str(last_run_status) + ")"
             else:
                 last_run_text = "never"
-            info_label = QLabel(
-                pipeline_name + "\ncreated: " + created_at_text
-                + " | last run: " + last_run_text)
-            info_label.setWordWrap(True)
-            row_layout.addWidget(info_label, 1)
+            info_layout = QVBoxLayout()
+            info_layout.setSpacing(0)
+            name_label = QLabel(pipeline_name)
+            name_label.setObjectName("pipelineName")
+            name_label.setWordWrap(True)
+            info_layout.addWidget(name_label)
+            caption_label = QLabel(
+                "created: " + created_at_text + " | last run: " + last_run_text)
+            caption_label.setProperty("labelStyle", "caption")
+            caption_label.setWordWrap(True)
+            info_layout.addWidget(caption_label)
+            row_layout.addLayout(info_layout, 1)
 
-            run_button = QPushButton("Run")
+            action_icon_size = QSize(ICON_SIZE_BUTTON, ICON_SIZE_BUTTON)
+
+            run_button = QToolButton()
+            run_button.setIcon(get_icon("run", self.tokens["accent"]))
+            run_button.setIconSize(action_icon_size)
+            run_button.setToolTip("Run this pipeline")
             run_button.clicked.connect(
                 partial(self.start_pipeline_run, pipeline_name, "pipeline"))
             if self.pipeline_run_active:
@@ -2719,18 +2876,27 @@ class GeoGenieDockPanel(QDockWidget):
             self.pipeline_run_buttons.append(run_button)
             row_layout.addWidget(run_button)
 
-            view_button = QPushButton("View")
+            view_button = QToolButton()
+            view_button.setIcon(get_icon("view", self.tokens["text_secondary"]))
+            view_button.setIconSize(action_icon_size)
+            view_button.setToolTip("View the generated pipeline code")
             view_button.clicked.connect(partial(self.view_pipeline, pipeline_name))
             row_layout.addWidget(view_button)
 
-            edit_layout_button = QPushButton("Edit Layout")
+            edit_layout_button = QToolButton()
+            edit_layout_button.setIcon(
+                get_icon("layout", self.tokens["text_secondary"]))
+            edit_layout_button.setIconSize(action_icon_size)
             edit_layout_button.setToolTip(
                 "Open this pipeline's map layout template in the Layout Designer")
             edit_layout_button.clicked.connect(
                 partial(self.edit_pipeline_layout, pipeline_name))
             row_layout.addWidget(edit_layout_button)
 
-            delete_button = QPushButton("Delete")
+            delete_button = QToolButton()
+            delete_button.setIcon(get_icon("delete", self.tokens["error"]))
+            delete_button.setIconSize(action_icon_size)
+            delete_button.setToolTip("Delete this pipeline")
             delete_button.clicked.connect(partial(self.delete_pipeline, pipeline_name))
             row_layout.addWidget(delete_button)
 
@@ -2796,7 +2962,7 @@ class GeoGenieDockPanel(QDockWidget):
         :type run_buttons_enabled: bool
         """
         if run_buttons_enabled:
-            run_tooltip = ""
+            run_tooltip = "Run this pipeline"
         else:
             run_tooltip = self.run_busy_tooltip
         for run_button in self.pipeline_run_buttons:
@@ -2823,13 +2989,18 @@ class GeoGenieDockPanel(QDockWidget):
 
         if self.run_origin_tab == "chat":
             progress_card = QFrame()
-            progress_card.setFrameShape(QFrame.Shape.StyledPanel)
+            progress_card.setProperty("geogenieCard", True)
+            progress_card.setProperty("cardAccent", "accent")
             progress_card_layout = QVBoxLayout(progress_card)
+            progress_card_layout.setContentsMargins(
+                SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+            progress_card_layout.setSpacing(SPACE_SM)
             stage_row_layout = QHBoxLayout()
             self.chat_run_stage_label = QLabel(starting_text)
             self.chat_run_stage_label.setWordWrap(True)
             stage_row_layout.addWidget(self.chat_run_stage_label, 1)
             self.chat_run_elapsed_label = QLabel("0s")
+            self.chat_run_elapsed_label.setProperty("labelStyle", "caption")
             stage_row_layout.addWidget(self.chat_run_elapsed_label)
             progress_card_layout.addLayout(stage_row_layout)
             self.chat_run_progress_bar = QProgressBar()
@@ -2981,26 +3152,36 @@ class GeoGenieDockPanel(QDockWidget):
         :type error_lines: list
         """
         summary_card = QFrame()
-        summary_card.setObjectName("geogenieRunSummaryCard")
+        summary_card.setProperty("geogenieCard", True)
         if run_succeeded:
-            border_color = "#2e7d32"
+            summary_card.setProperty("cardAccent", "success")
         else:
-            border_color = "#c62828"
-        summary_card.setStyleSheet(
-            "#geogenieRunSummaryCard { border: 2px solid " + border_color
-            + "; border-radius: 4px; }")
+            summary_card.setProperty("cardAccent", "error")
         card_layout = QVBoxLayout(summary_card)
+        card_layout.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        card_layout.setSpacing(SPACE_SM)
 
+        title_row_layout = QHBoxLayout()
+        title_row_layout.setSpacing(SPACE_SM)
+        title_icon_label = QLabel()
         if run_succeeded:
+            title_icon_label.setPixmap(
+                get_pixmap("check", self.tokens["success"], ICON_SIZE_INLINE))
             title_label = QLabel(
                 "Pipeline " + pipeline_name + " finished successfully in "
                 + elapsed_text + ".")
         else:
+            title_icon_label.setPixmap(
+                get_pixmap("error", self.tokens["error"], ICON_SIZE_INLINE))
             title_label = QLabel(
                 "Pipeline " + pipeline_name + " failed after "
                 + elapsed_text + ".")
+        title_row_layout.addWidget(
+            title_icon_label, 0, Qt.AlignmentFlag.AlignTop)
+        title_label.setObjectName("geogenieCardTitle")
         title_label.setWordWrap(True)
-        card_layout.addWidget(title_label)
+        title_row_layout.addWidget(title_label, 1)
+        card_layout.addLayout(title_row_layout)
 
         if run_succeeded:
             if new_output_paths:
@@ -3021,7 +3202,10 @@ class GeoGenieDockPanel(QDockWidget):
             card_layout.addWidget(files_label)
 
             summary_button_layout = QHBoxLayout()
+            summary_button_layout.addStretch(1)
             open_output_button = QPushButton("Open Output")
+            open_output_button.setIcon(
+                get_icon("folder-open", self.tokens["text_primary"]))
             open_output_button.setToolTip(
                 "Open the newest output file, or the output folder when the "
                 "run produced no files")
@@ -3029,12 +3213,14 @@ class GeoGenieDockPanel(QDockWidget):
                 partial(self.open_run_output, list(new_output_paths)))
             summary_button_layout.addWidget(open_output_button)
             load_outputs_button = QPushButton("Load in QGIS")
+            load_outputs_button.setProperty("buttonStyle", "primary")
+            load_outputs_button.setIcon(
+                get_icon("layout", self.tokens["text_on_accent"]))
             load_outputs_button.setToolTip(
                 "Load the run's raster and vector outputs into the project")
             load_outputs_button.clicked.connect(
                 partial(self.load_run_outputs, list(new_output_paths)))
             summary_button_layout.addWidget(load_outputs_button)
-            summary_button_layout.addStretch(1)
             card_layout.addLayout(summary_button_layout)
         else:
             if error_lines:
@@ -3045,10 +3231,12 @@ class GeoGenieDockPanel(QDockWidget):
             card_layout.addWidget(error_label)
 
             summary_button_layout = QHBoxLayout()
+            summary_button_layout.addStretch(1)
             view_log_button = QPushButton("View Full Log")
+            view_log_button.setIcon(
+                get_icon("view", self.tokens["text_primary"]))
             view_log_button.clicked.connect(self.switch_to_log_tab)
             summary_button_layout.addWidget(view_log_button)
-            summary_button_layout.addStretch(1)
             card_layout.addLayout(summary_button_layout)
 
         if self.run_origin_tab == "chat":

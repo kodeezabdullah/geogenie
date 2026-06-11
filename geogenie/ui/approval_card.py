@@ -20,11 +20,14 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
     QFormLayout,
     QHBoxLayout,
-    QGroupBox,
+    QFrame,
     QLabel,
     QLineEdit,
     QPushButton,
 )
+
+from .theme import SPACE_LG, SPACE_SM, get_active_tokens
+from .icons import get_icon
 
 
 class ApprovalCard(QWidget):
@@ -67,35 +70,59 @@ class ApprovalCard(QWidget):
         self.plan_dictionary = dict(plan_dictionary)
         self.value_labels = {}
         self.value_edit_fields = {}
+        tokens = get_active_tokens()
 
-        card_layout = QVBoxLayout(self)
-        card_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+
+        card_frame = QFrame()
+        card_frame.setProperty("geogenieCard", True)
+        card_frame.setProperty("cardAccent", "accent")
+        outer_layout.addWidget(card_frame)
+
+        card_layout = QVBoxLayout(card_frame)
+        card_layout.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        card_layout.setSpacing(SPACE_SM)
 
         pipeline_name = self.plan_dictionary.get("pipeline_name", "untitled_pipeline")
-        self.plan_group_box = QGroupBox("Proposed plan: " + str(pipeline_name))
-        self.form_layout = QFormLayout(self.plan_group_box)
+        title_label = QLabel("Proposed plan: " + str(pipeline_name))
+        title_label.setObjectName("geogenieCardTitle")
+        title_label.setWordWrap(True)
+        card_layout.addWidget(title_label)
+
+        self.form_layout = QFormLayout()
+        self.form_layout.setHorizontalSpacing(SPACE_LG)
+        self.form_layout.setVerticalSpacing(SPACE_SM // 2)
 
         for row_label, plan_key in self.row_definitions:
             value_label = QLabel(self.format_value_for_display(plan_key))
             value_label.setWordWrap(True)
             self.value_labels[plan_key] = value_label
-            self.form_layout.addRow(row_label + ":", value_label)
+            field_label = QLabel(row_label)
+            field_label.setProperty("labelStyle", "caption")
+            self.form_layout.addRow(field_label, value_label)
 
-        card_layout.addWidget(self.plan_group_box)
+        card_layout.addLayout(self.form_layout)
 
         button_row_layout = QHBoxLayout()
+        button_row_layout.addStretch(1)
+
         self.edit_plan_button = QPushButton("Edit Plan")
+        self.edit_plan_button.setIcon(get_icon("edit", tokens["text_primary"]))
         self.edit_plan_button.clicked.connect(self.enter_edit_mode)
         button_row_layout.addWidget(self.edit_plan_button)
 
         self.confirm_edits_button = QPushButton("Confirm Edits")
+        self.confirm_edits_button.setIcon(
+            get_icon("check", tokens["text_primary"]))
         self.confirm_edits_button.clicked.connect(self.confirm_edits)
         self.confirm_edits_button.setVisible(False)
         button_row_layout.addWidget(self.confirm_edits_button)
 
-        button_row_layout.addStretch(1)
-
         self.approve_button = QPushButton("Approve")
+        self.approve_button.setProperty("buttonStyle", "primary")
+        self.approve_button.setIcon(
+            get_icon("check", tokens["text_on_accent"]))
         self.approve_button.clicked.connect(self.emit_approved)
         button_row_layout.addWidget(self.approve_button)
 
