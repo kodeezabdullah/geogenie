@@ -79,19 +79,47 @@ if (Test-Path $outputZipPath) {
     Remove-Item -Force $outputZipPath
 }
 
-# Compress the staged geogenie folder so the archive has a single top-level
-# geogenie/ entry, exactly as the QGIS repository expects.
-Compress-Archive -Path $stagedPluginDirectory -DestinationPath $outputZipPath -Force
+# Build the archive entry by entry instead of with Compress-Archive. On Windows
+# PowerShell 5.1 Compress-Archive writes entry names with backslash separators,
+# which violates the ZIP specification and is rejected by the QGIS plugin
+# repository ("archive does not conform to the ZIP specification, it cannot
+# contain backslashes in file names"). Creating entries by hand lets every
+# entry name use forward slashes, with the single top-level geogenie/ folder
+# the repository requires.
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$zipArchive = [System.IO.Compression.ZipFile]::Open(
+    $outputZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem -Path $stagedPluginDirectory -Recurse -File | ForEach-Object {
+        $relativePath = $_.FullName.Substring($stagingRootDirectory.Length).TrimStart('\')
+        $entryName = $relativePath -replace '\\', '/'
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $zipArchive, $_.FullName, $entryName,
+            [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+}
+finally {
+    $zipArchive.Dispose()
+}
 
 Remove-Item -Recurse -Force $stagingRootDirectory
 
 Write-Host "Built: $outputZipPath"
 Write-Host ""
 Write-Host "Archive contents:"
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($outputZipPath)
 try {
+    $backslashEntries = @($archive.Entries | Where-Object { $_.FullName -like '*\*' })
     $archive.Entries | ForEach-Object { Write-Host "  $($_.FullName)" }
+    if ($backslashEntries.Count -gt 0) {
+        Write-Error "Archive contains $($backslashEntries.Count) entr(y/ies) with backslashes - not ZIP spec compliant."
+    }
+    else {
+        Write-Host ""
+        Write-Host "All entry names use forward slashes (ZIP spec compliant)."
+    }
 }
 finally {
     $archive.Dispose()
