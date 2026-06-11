@@ -9,13 +9,16 @@
         license              : GNU GPL v2 or any later version
  ***************************************************************************/
 
- The conversational chat surface for the Chat tab. Renders right-aligned user
- bubbles and left-aligned assistant bubbles with word wrap and selectable
- text, shows an animated typing indicator while a worker runs, and can embed
- arbitrary widgets (approval card, progress card, result summary card) as
- full-width bubbles in the conversation flow. The input row grows up to four
- lines; Enter sends and Shift+Enter inserts a newline. The widget performs no
- network calls itself; it only emits signals the dock panel acts on.
+ The conversational chat surface for the Chat tab and the scoped tab chats.
+ Renders right-aligned user bubbles and left-aligned assistant bubbles with
+ word wrap and selectable text, shows an animated typing indicator while a
+ worker runs, and can embed arbitrary widgets (approval card, progress card,
+ result summary card) as full-width bubbles in the conversation flow. The
+ input row grows up to four lines; Enter sends and Shift+Enter inserts a
+ newline. The scope parameter ("general", "fetch", "analyze", "pipeline")
+ only selects the input placeholder text; all conversation behaviour is
+ identical across scopes. The widget performs no network calls itself; it
+ only emits signals the dock panel acts on.
 """
 
 from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal
@@ -63,6 +66,19 @@ class ChatWidget(QWidget):
     input_max_visible_lines = 4
     typing_animation_interval_ms = 400
 
+    scope_input_placeholders = {
+        "general": (
+            "Describe your GIS task... (Enter sends, Shift+Enter for a new "
+            "line)"),
+        "fetch": (
+            "Ask for satellite scenes... e.g. Sentinel-2 over Lahore last "
+            "week"),
+        "analyze": (
+            "Ask for an analysis... e.g. NDVI on the newest layer"),
+        "pipeline": (
+            "Manage saved pipelines... e.g. run the lahore one"),
+    }
+
     user_bubble_style = (
         "background-color: #1565c0; color: white; border-radius: 8px; "
         "padding: 8px;")
@@ -73,10 +89,16 @@ class ChatWidget(QWidget):
         "background-color: #fdecea; color: #b71c1c; border: 1px solid "
         "#c62828; border-radius: 8px; padding: 8px;")
 
-    def __init__(self, parent=None):
-        """Build the message area, typing indicator machinery, and input row."""
+    def __init__(self, scope="general", parent=None):
+        """Build the message area, typing indicator machinery, and input row.
+
+        :param scope: One of "general", "fetch", "analyze", or "pipeline".
+            Selects the input placeholder text only.
+        :type scope: str
+        """
         super(ChatWidget, self).__init__(parent)
 
+        self.scope = scope
         self.typing_indicator_row = None
         self.typing_indicator_label = None
         self.typing_dot_count = 1
@@ -109,7 +131,8 @@ class ChatWidget(QWidget):
         input_row_layout = QHBoxLayout()
         self.input_edit = ChatInputEdit()
         self.input_edit.setPlaceholderText(
-            "Describe your GIS task... (Enter sends, Shift+Enter for a new line)")
+            self.scope_input_placeholders.get(
+                scope, self.scope_input_placeholders["general"]))
         self.input_edit.send_requested.connect(self.send_current_message)
         self.input_edit.textChanged.connect(self.adjust_input_height)
         input_row_layout.addWidget(self.input_edit, 1)
@@ -139,6 +162,21 @@ class ChatWidget(QWidget):
         self.input_edit.clear()
         self.add_user_message(message_text)
         self.message_sent.emit(message_text)
+
+    def set_input_text(self, input_text):
+        """Pre-fill the input field without sending, and focus it.
+
+        Used when a scoped tab chat redirects a message to the main Chat
+        tab: the message lands in the input ready to send, never auto-sent.
+
+        :param input_text: The text placed in the input field.
+        :type input_text: str
+        """
+        self.input_edit.setPlainText(input_text)
+        input_cursor = self.input_edit.textCursor()
+        input_cursor.movePosition(input_cursor.MoveOperation.End)
+        self.input_edit.setTextCursor(input_cursor)
+        self.input_edit.setFocus()
 
     def set_input_enabled(self, input_enabled):
         """Enable or disable the input field and Send button.

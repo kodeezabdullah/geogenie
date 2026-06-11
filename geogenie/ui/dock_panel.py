@@ -27,7 +27,11 @@
  produces one plan and one run, first-run onboarding happens inside the chat
  with zero network calls, the approval card, live progress, and result
  summary all render as chat bubbles, and every AI call requires the user's
- own OpenRouter API key while only free models are used.
+ own OpenRouter API key while only free models are used. Phase 7.6 gives the
+ Fetch, Analyze, and Pipeline tabs their own scoped chat on top of the
+ existing controls: each scope keeps its own conversation, turns one
+ confirmed request into one action driving the existing tab machinery, and
+ redirects out-of-scope requests to the Chat tab with the message pre-filled.
 """
 
 import json
@@ -36,7 +40,7 @@ import tempfile
 from datetime import datetime, timedelta
 from functools import partial
 
-from qgis.PyQt.QtCore import pyqtSignal, QTime, QDate, QTimer
+from qgis.PyQt.QtCore import Qt, pyqtSignal, QTime, QDate, QTimer
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QWidget,
@@ -117,6 +121,24 @@ class GeoGenieDockPanel(QDockWidget):
         "it costs nothing. The key is stored privately in your QGIS settings "
         "and is only sent to OpenRouter when you send a message.")
 
+    fetch_chat_greeting_text = (
+        "Ask me to find satellite imagery. Try: Sentinel-2 scenes over "
+        "Lahore from last week")
+    analyze_chat_greeting_text = (
+        "Ask me to run an analysis on a loaded raster. Try: NDVI on the "
+        "newest layer")
+    pipeline_chat_greeting_text = (
+        "Ask me to run, view, delete, or schedule a saved pipeline. Try: "
+        "run the lahore pipeline")
+
+    scoped_chat_greetings = {
+        "fetch": fetch_chat_greeting_text,
+        "analyze": analyze_chat_greeting_text,
+        "pipeline": pipeline_chat_greeting_text,
+    }
+
+    scheduler_schedule_types = ["Daily", "Weekly", "Monthly"]
+
     run_busy_tooltip = "A pipeline is already running"
     run_summary_max_listed_files = 8
     run_error_line_count = 5
@@ -131,6 +153,13 @@ class GeoGenieDockPanel(QDockWidget):
     analysis_type_change = "Change Detection"
 
     coming_later_analysis_types = [analysis_type_lulc, analysis_type_change]
+
+    # Maps the scoped chat's lowercase analysis names onto the dropdown labels.
+    chat_analysis_display_names = {
+        "ndvi": analysis_type_ndvi,
+        "ndwi": analysis_type_ndwi,
+        "flood": analysis_type_flood,
+    }
 
     # Default manual breakpoints as (threshold_upper, label) per analysis.
     default_breakpoints = {
@@ -178,6 +207,15 @@ class GeoGenieDockPanel(QDockWidget):
         self.chat_run_stage_label = None
         self.chat_run_progress_bar = None
         self.chat_run_elapsed_label = None
+        self.scoped_chat_widgets = {}
+        self.scoped_conversations = {"fetch": [], "analyze": [], "pipeline": []}
+        self.scoped_chat_workers = {"fetch": None, "analyze": None, "pipeline": None}
+        self.scoped_last_user_message = {"fetch": "", "analyze": "", "pipeline": ""}
+        self.fetch_chat_search_pending = False
+        self.analyze_chat_run_pending = False
+        self.analyze_pending_layer_options = None
+        self.analyze_pending_analysis = None
+        self.pipeline_pending_delete_name = None
         self.pipeline_manager = PipelineManager()
         self.pipeline_run_worker = None
         self.pipeline_run_active = False
@@ -241,6 +279,9 @@ class GeoGenieDockPanel(QDockWidget):
 
         self.refresh_pipeline_list()
         self.initialize_chat_conversation()
+        for scoped_name in ("fetch", "analyze", "pipeline"):
+            self.scoped_chat_widgets[scoped_name].add_assistant_message(
+                self.scoped_chat_greetings[scoped_name])
 
     def build_chat_tab(self):
         """Build the Chat tab: the conversational chat surface.
@@ -600,21 +641,747 @@ class GeoGenieDockPanel(QDockWidget):
         self.onboarding_why_label = None
         self.initialize_chat_conversation()
 
-    def build_fetch_tab(self):
-        """Build the Fetch tab: scene search controls plus a results list.
+    def on_manual_section_toggled(self, toggle_button, content_widget, expanded):
+        """Show or hide a tab's collapsible manual controls section.
 
-        The search form carries a source dropdown, an area field, a date range
-        defaulting to today minus nine days through today minus two days, a
-        cloud cover spinbox, and a Search Scenes button. Below it a scrollable
-        results area lists one selectable row per found scene, and a Download
-        Selected button with an overall progress bar drives downloads. Search
+        :param toggle_button: The section's arrow toggle button.
+        :type toggle_button: QToolButton
+        :param content_widget: The widget holding the manual controls.
+        :type content_widget: QWidget
+        :param expanded: Whether the section is now expanded.
+        :type expanded: bool
+        """
+        content_widget.setVisible(expanded)
+        if expanded:
+            toggle_button.setArrowType(Qt.ArrowType.DownArrow)
+        else:
+            toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+
+    def build_scoped_action_card(self, message_text, button_definitions):
+        """Build a chat card with a message and inline buttons for a scoped chat.
+
+        Unlike build_chat_action_card this never touches the onboarding step
+        button state; onboarding only ever runs in the general Chat tab.
+
+        :param message_text: The card's message.
+        :type message_text: str
+        :param button_definitions: Pairs of button label and click callback.
+        :type button_definitions: list
+
+        :returns: The card frame, ready for add_widget_bubble.
+        :rtype: QFrame
+        """
+        card_frame = QFrame()
+        card_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        card_layout = QVBoxLayout(card_frame)
+        message_label = QLabel(message_text)
+        message_label.setWordWrap(True)
+        card_layout.addWidget(message_label)
+
+        button_row_layout = QHBoxLayout()
+        for button_label, button_callback in button_definitions:
+            action_button = QPushButton(button_label)
+            action_button.clicked.connect(button_callback)
+            button_row_layout.addWidget(action_button)
+        button_row_layout.addStretch(1)
+        card_layout.addLayout(button_row_layout)
+
+        return card_frame
+
+    def on_scoped_message_sent(self, scope, message_text):
+        """Record a scoped chat message and answer it.
+
+        Pending local interactions are resolved first without any network
+        call: a typed yes/no for a pipeline deletion, or a numbered layer
+        choice in the Analyze chat. Everything else joins the scope's own
+        conversation history and runs a scoped chat turn.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        :param message_text: The user's chat message.
+        :type message_text: str
+        """
+        self.scoped_last_user_message[scope] = message_text
+        self.append_log(
+            scope.capitalize() + " chat message sent: " + message_text)
+
+        if scope == "pipeline" and self.pipeline_pending_delete_name is not None:
+            self.handle_pipeline_delete_confirmation(message_text)
+            return
+        if scope == "analyze" and self.analyze_pending_layer_options is not None:
+            self.handle_analyze_layer_choice(message_text)
+            return
+
+        self.scoped_conversations[scope].append(
+            {"role": "user", "content": message_text})
+        self.start_scoped_chat_turn(scope)
+
+    def start_scoped_chat_turn(self, scope):
+        """Run one scoped chat turn on a background worker.
+
+        Uses the same request path and key handling as the main Chat tab:
+        without a stored API key an Add Key bubble is rendered and no
+        network call happens.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        active_worker = self.scoped_chat_workers[scope]
+        if active_worker is not None and active_worker.isRunning():
+            self.append_log(
+                "A " + scope + " chat turn is already running; message "
+                "queued in history.")
+            return
+        if not self.settings_manager.get_openrouter_api_key().strip():
+            self.show_scoped_add_key_bubble(scope)
+            return
+
+        scoped_chat_widget = self.scoped_chat_widgets[scope]
+        scoped_chat_widget.set_input_enabled(False)
+        scoped_chat_widget.show_typing_indicator()
+
+        scoped_worker = ChatWorker(
+            self.scoped_conversations[scope],
+            scope=scope,
+            scope_context=self.build_scope_context(scope))
+        scoped_worker.finished.connect(partial(self.on_scoped_chat_reply, scope))
+        scoped_worker.error.connect(partial(self.on_scoped_chat_error, scope))
+        scoped_worker.api_key_missing.connect(
+            partial(self.on_scoped_api_key_missing, scope))
+        scoped_worker.log_line.connect(self.append_log)
+        self.scoped_chat_workers[scope] = scoped_worker
+        scoped_worker.start()
+
+    def build_scope_context(self, scope):
+        """Build the light context text appended to a scoped system prompt.
+
+        The fetch scope gets the available source list, the analyze scope
+        the loaded raster layer names, and the pipeline scope the saved
+        pipeline names, so the model can resolve loose references itself.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+
+        :returns: The context text, or None for an unknown scope.
+        :rtype: str
+        """
+        if scope == "fetch":
+            return ("Available imagery sources: "
+                    + ", ".join(supported_source_names))
+        if scope == "analyze":
+            raster_layer_names = []
+            for map_layer in QgsProject.instance().mapLayers().values():
+                if isinstance(map_layer, QgsRasterLayer):
+                    raster_layer_names.append(map_layer.name())
+            if raster_layer_names:
+                return ("Currently loaded raster layers, oldest first: "
+                        + ", ".join(raster_layer_names))
+            return "No raster layers are currently loaded in the project."
+        if scope == "pipeline":
+            try:
+                pipeline_names = [pipeline_entry["name"] for pipeline_entry
+                                  in self.pipeline_manager.list_pipelines()]
+            except Exception:
+                pipeline_names = []
+            if pipeline_names:
+                return "Saved pipelines: " + ", ".join(pipeline_names)
+            return "No pipelines are saved yet."
+        return None
+
+    def finish_scoped_chat_turn_ui(self, scope):
+        """Hide a scoped chat's typing indicator and re-enable its input.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        scoped_chat_widget = self.scoped_chat_widgets[scope]
+        scoped_chat_widget.hide_typing_indicator()
+        scoped_chat_widget.set_input_enabled(True)
+
+    def on_scoped_chat_reply(self, scope, reply_dictionary):
+        """Render a validated scoped reply and dispatch a confirmed action.
+
+        Question replies just render. Redirect replies render as a card with
+        a Go to Chat tab button that pre-fills the main chat input. Action
+        replies render the one-line summary, then drive the owning tab's
+        existing machinery; exactly one action runs per confirmed turn.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        :param reply_dictionary: The validated reply from the worker.
+        :type reply_dictionary: dict
+        """
+        self.finish_scoped_chat_turn_ui(scope)
+        self.scoped_conversations[scope].append(
+            {"role": "assistant", "content": json.dumps(reply_dictionary)})
+
+        if reply_dictionary["type"] == "redirect":
+            self.show_redirect_card(scope, reply_dictionary["message"])
+            return
+
+        self.scoped_chat_widgets[scope].add_assistant_message(
+            reply_dictionary["message"])
+
+        if reply_dictionary["type"] != "action":
+            return
+
+        action_dictionary = reply_dictionary["action"]
+        self.append_log(
+            "Scoped action confirmed (" + scope + "): "
+            + json.dumps(action_dictionary))
+        if scope == "fetch":
+            self.handle_fetch_action(action_dictionary)
+        elif scope == "analyze":
+            self.handle_analyze_action(action_dictionary)
+        elif scope == "pipeline":
+            self.handle_pipeline_action(action_dictionary)
+
+    def on_scoped_chat_error(self, scope, error_message):
+        """Render a scoped chat failure as an error bubble with Retry.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        :param error_message: The user-facing failure description; full
+            per-model details are already in the Log tab.
+        :type error_message: str
+        """
+        self.finish_scoped_chat_turn_ui(scope)
+        self.append_log("Error: " + error_message)
+        self.scoped_chat_widgets[scope].add_error_message(
+            error_message,
+            retry_callback=partial(self.retry_scoped_chat_turn, scope))
+
+    def retry_scoped_chat_turn(self, scope):
+        """Resend a scoped conversation after a failed chat turn.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        if not self.scoped_conversations[scope]:
+            return
+        self.append_log("Retrying the last " + scope + " chat message.")
+        self.start_scoped_chat_turn(scope)
+
+    def on_scoped_api_key_missing(self, scope):
+        """Render the Add Key bubble when a scoped worker found no stored key.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        self.finish_scoped_chat_turn_ui(scope)
+        self.show_scoped_add_key_bubble(scope)
+
+    def show_scoped_add_key_bubble(self, scope):
+        """Add an Add Key bubble to a scoped chat.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        self.append_log("Chat blocked: no OpenRouter API key is stored.")
+        add_key_card = self.build_scoped_action_card(
+            self.add_key_bubble_text,
+            [("Add Key", partial(self.on_scoped_add_key, scope))])
+        self.scoped_chat_widgets[scope].add_widget_bubble(add_key_card)
+
+    def on_scoped_add_key(self, scope):
+        """Open settings on the key field, then resume the pending scoped turn.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        settings_dialog = SettingsDialog(self, focus_api_key=True)
+        settings_dialog.exec()
+        scoped_chat_widget = self.scoped_chat_widgets[scope]
+        if not self.settings_manager.get_openrouter_api_key().strip():
+            scoped_chat_widget.add_assistant_message(
+                "Still no key saved. Click Add Key again when you have one.")
+            return
+        scoped_chat_widget.add_checkmark_message("OpenRouter API key saved.")
+        scoped_conversation = self.scoped_conversations[scope]
+        if scoped_conversation and scoped_conversation[-1].get("role") == "user":
+            self.start_scoped_chat_turn(scope)
+
+    def show_redirect_card(self, scope, redirect_message):
+        """Render a redirect reply: the message plus a Go to Chat tab button.
+
+        The button switches to the Chat tab and pre-fills the user's
+        original message in its input; nothing is auto-sent.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        :param redirect_message: The friendly out-of-scope note.
+        :type redirect_message: str
+        """
+        redirect_card = self.build_scoped_action_card(
+            redirect_message,
+            [("Go to Chat tab",
+              partial(self.go_to_chat_tab_with_message,
+                      self.scoped_last_user_message[scope]))])
+        self.scoped_chat_widgets[scope].add_widget_bubble(redirect_card)
+
+    def go_to_chat_tab_with_message(self, user_message):
+        """Switch to the Chat tab and pre-fill its input without sending.
+
+        :param user_message: The message placed in the Chat tab input.
+        :type user_message: str
+        """
+        self.tab_widget.setCurrentIndex(0)
+        self.chat_widget.set_input_text(user_message)
+
+    def on_scoped_new_chat_requested(self, scope):
+        """Clear a scoped conversation after confirmation.
+
+        Only that scope's history and pending interactions are reset; the
+        Log tab and the other chats are untouched.
+
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+        """
+        confirmation = QMessageBox.question(
+            self,
+            "New chat",
+            "Start a new " + scope + " chat? The current conversation will "
+            "be cleared. The Log tab is not affected.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+
+        scoped_chat_widget = self.scoped_chat_widgets[scope]
+        scoped_chat_widget.clear_messages()
+        self.scoped_conversations[scope] = []
+        self.scoped_last_user_message[scope] = ""
+        if scope == "fetch":
+            self.fetch_chat_search_pending = False
+        elif scope == "analyze":
+            self.analyze_chat_run_pending = False
+            self.analyze_pending_layer_options = None
+            self.analyze_pending_analysis = None
+        elif scope == "pipeline":
+            self.pipeline_pending_delete_name = None
+        scoped_chat_widget.add_assistant_message(
+            self.scoped_chat_greetings[scope])
+
+    def handle_fetch_action(self, action_dictionary):
+        """Run a confirmed search_scenes action through the Fetch tab form.
+
+        The form fields are filled from the action, the manual controls
+        section expands, and the existing search starts. Downloading stays
+        on the result rows. When a search or download is already running
+        the chat says so instead of queueing.
+
+        :param action_dictionary: The validated search_scenes action.
+        :type action_dictionary: dict
+        """
+        if self.scene_search_worker is not None and self.scene_search_worker.isRunning():
+            self.fetch_chat_widget.add_assistant_message(
+                "A scene search is already running. Wait for it to finish, "
+                "then ask again.")
+            return
+        if self.scene_download_worker is not None and self.scene_download_worker.isRunning():
+            self.fetch_chat_widget.add_assistant_message(
+                "A download is already running. Wait for it to finish, then "
+                "ask again.")
+            return
+
+        source_index = self.fetch_source_combo.findText(
+            action_dictionary["source"])
+        if source_index >= 0:
+            self.fetch_source_combo.setCurrentIndex(source_index)
+        self.fetch_area_edit.setText(action_dictionary["area"])
+
+        today_date = QDate.currentDate()
+        end_date = today_date.addDays(-action_dictionary["offset_days"])
+        start_date = end_date.addDays(-action_dictionary["days_back"])
+        self.fetch_date_from_edit.setDate(start_date)
+        self.fetch_date_to_edit.setDate(end_date)
+        self.fetch_cloud_spinbox.setValue(action_dictionary["cloud_max"])
+
+        self.fetch_manual_toggle_button.setChecked(True)
+        self.fetch_chat_search_pending = True
+        self.start_scene_search()
+
+    def list_analyze_layer_options(self):
+        """Return the Analyze input choices as (combo index, name) pairs.
+
+        The input combo is repopulated first so the options reflect the
+        current project layers and browsed files.
+
+        :returns: One (combo index, display name) pair per input choice.
+        :rtype: list
+        """
+        self.populate_analyze_layer_combos()
+        layer_options = []
+        for combo_index in range(self.analyze_input_combo.count()):
+            layer_options.append(
+                (combo_index, self.analyze_input_combo.itemText(combo_index)))
+        return layer_options
+
+    def newest_analyze_layer_index(self, layer_options):
+        """Return the combo index of the most recently added raster layer.
+
+        Project layers come first in the combo in load order, so the last
+        project raster is the newest; browsed files only win when no
+        project raster is loaded.
+
+        :param layer_options: The (combo index, name) pairs of all options.
+        :type layer_options: list
+
+        :returns: The combo index to analyze.
+        :rtype: int
+        """
+        project_raster_count = 0
+        for map_layer in QgsProject.instance().mapLayers().values():
+            if isinstance(map_layer, QgsRasterLayer):
+                project_raster_count = project_raster_count + 1
+        if 0 < project_raster_count <= len(layer_options):
+            return layer_options[project_raster_count - 1][0]
+        return layer_options[len(layer_options) - 1][0]
+
+    def handle_analyze_action(self, action_dictionary):
+        """Resolve the target layer for a confirmed run_analysis action.
+
+        A "newest" hint takes the most recently added raster, a name
+        fragment is matched against the input choices, and "ask" or an
+        ambiguous match lists numbered options in the chat for the next
+        message to resolve. When an analysis step is already running the
+        chat says so instead of queueing.
+
+        :param action_dictionary: The validated run_analysis action.
+        :type action_dictionary: dict
+        """
+        if self.analysis_workers_busy():
+            self.analyze_chat_widget.add_assistant_message(
+                "An analysis step is already running. Wait for it to "
+                "finish, then ask again.")
+            return
+
+        layer_options = self.list_analyze_layer_options()
+        if not layer_options:
+            self.analyze_chat_widget.add_assistant_message(
+                "No raster layers are loaded yet. Download a scene in the "
+                "Fetch tab first, or use Browse in the controls below.")
+            return
+
+        analysis_name = action_dictionary["analysis"]
+        layer_hint = action_dictionary["layer_hint"]
+
+        if layer_hint == "ask":
+            self.show_analyze_layer_choices(
+                analysis_name, layer_options,
+                "Which layer should I analyze?")
+            return
+        if layer_hint == "newest":
+            self.start_chat_analysis(
+                analysis_name, self.newest_analyze_layer_index(layer_options))
+            return
+
+        matched_options = []
+        for layer_option in layer_options:
+            if layer_hint.lower() in layer_option[1].lower():
+                matched_options.append(layer_option)
+        if len(matched_options) == 1:
+            self.start_chat_analysis(analysis_name, matched_options[0][0])
+            return
+        if len(matched_options) > 1:
+            self.show_analyze_layer_choices(
+                analysis_name, matched_options,
+                "Several layers match \"" + layer_hint + "\". Which one?")
+            return
+        self.show_analyze_layer_choices(
+            analysis_name, layer_options,
+            "I couldn't find a layer matching \"" + layer_hint + "\". "
+            "Which one should I use?")
+
+    def show_analyze_layer_choices(self, analysis_name, layer_options, intro_text):
+        """List numbered layer options in the Analyze chat and await a choice.
+
+        The next user message resolves the choice locally with no network
+        call.
+
+        :param analysis_name: The pending analysis: "ndvi", "ndwi", "flood".
+        :type analysis_name: str
+        :param layer_options: The candidate (combo index, name) pairs.
+        :type layer_options: list
+        :param intro_text: The question shown above the numbered options.
+        :type intro_text: str
+        """
+        choice_lines = [intro_text]
+        for option_number, layer_option in enumerate(layer_options, start=1):
+            choice_lines.append(str(option_number) + ". " + layer_option[1])
+        choice_lines.append("Reply with a number to continue.")
+        self.analyze_pending_layer_options = list(layer_options)
+        self.analyze_pending_analysis = analysis_name
+        self.analyze_chat_widget.add_assistant_message("\n".join(choice_lines))
+
+    def handle_analyze_layer_choice(self, message_text):
+        """Resolve a pending numbered layer choice from the Analyze chat.
+
+        A number picks the listed option; a unique name fragment also
+        works. Anything else keeps the choice pending and asks again.
+
+        :param message_text: The user's reply to the numbered options.
+        :type message_text: str
+        """
+        layer_options = self.analyze_pending_layer_options
+        choice_text = message_text.strip().lower()
+
+        chosen_option = None
+        if choice_text.isdigit():
+            choice_number = int(choice_text)
+            if 1 <= choice_number <= len(layer_options):
+                chosen_option = layer_options[choice_number - 1]
+        if chosen_option is None:
+            matched_options = []
+            for layer_option in layer_options:
+                if choice_text in layer_option[1].lower():
+                    matched_options.append(layer_option)
+            if len(matched_options) == 1:
+                chosen_option = matched_options[0]
+        if chosen_option is None:
+            self.analyze_chat_widget.add_assistant_message(
+                "Please reply with a number between 1 and "
+                + str(len(layer_options)) + ".")
+            return
+
+        analysis_name = self.analyze_pending_analysis
+        self.analyze_pending_layer_options = None
+        self.analyze_pending_analysis = None
+        self.start_chat_analysis(analysis_name, chosen_option[0])
+
+    def start_chat_analysis(self, analysis_name, input_combo_index):
+        """Drive the existing analysis flow for a chat-resolved layer.
+
+        The Analyze form is set to the resolved layer and analysis type and
+        the manual controls section expands so the stats and classification
+        flow stay visible in the existing panel. NDVI and NDWI start
+        immediately; flood detection needs a before image, so the chat asks
+        the user to pick it in the controls instead of guessing.
+
+        :param analysis_name: The analysis to run: "ndvi", "ndwi", "flood".
+        :type analysis_name: str
+        :param input_combo_index: The resolved input combo index.
+        :type input_combo_index: int
+        """
+        self.analyze_input_combo.setCurrentIndex(input_combo_index)
+        analysis_type_index = self.analyze_type_combo.findText(
+            self.chat_analysis_display_names[analysis_name])
+        if analysis_type_index >= 0:
+            self.analyze_type_combo.setCurrentIndex(analysis_type_index)
+        self.analyze_manual_toggle_button.setChecked(True)
+
+        chosen_layer_name = self.analyze_input_combo.itemText(input_combo_index)
+        if analysis_name == "flood":
+            self.analyze_chat_widget.add_assistant_message(
+                "Flood detection compares a before and an after image. I "
+                "set the after image to " + chosen_layer_name + "; pick the "
+                "before image in the controls below and click Run Analysis.")
+            return
+
+        self.analyze_chat_run_pending = True
+        self.analyze_chat_widget.add_assistant_message(
+            "Running " + analysis_name.upper() + " on "
+            + chosen_layer_name + "...")
+        self.run_analysis()
+
+    def handle_pipeline_action(self, action_dictionary):
+        """Run a confirmed pipeline action through the existing tab methods.
+
+        Running respects the one-run-at-a-time guard, viewing opens the
+        read-only viewer, deleting always asks for a typed yes in the chat
+        first, and scheduling asks for missing schedule details instead of
+        guessing.
+
+        :param action_dictionary: The validated pipeline action.
+        :type action_dictionary: dict
+        """
+        action_name = action_dictionary["action_name"]
+        pipeline_name = action_dictionary["pipeline_name"]
+
+        try:
+            saved_pipeline_names = [
+                pipeline_entry["name"] for pipeline_entry
+                in self.pipeline_manager.list_pipelines()]
+        except Exception as listing_error:
+            self.append_log("Error: Could not list pipelines: " + str(listing_error))
+            self.pipeline_chat_widget.add_error_message(
+                "Could not list pipelines: " + str(listing_error))
+            return
+
+        if pipeline_name not in saved_pipeline_names:
+            if saved_pipeline_names:
+                self.pipeline_chat_widget.add_assistant_message(
+                    "I couldn't find a pipeline named " + pipeline_name
+                    + ". Saved pipelines: " + ", ".join(saved_pipeline_names))
+            else:
+                self.pipeline_chat_widget.add_assistant_message(
+                    "No pipelines are saved yet. Approve a plan in the Chat "
+                    "tab to create one.")
+            return
+
+        if action_name == "run_pipeline":
+            if self.pipeline_run_active or (
+                    self.pipeline_run_worker is not None
+                    and self.pipeline_run_worker.isRunning()):
+                self.pipeline_chat_widget.add_assistant_message(
+                    "A pipeline is already running. Wait for it to finish, "
+                    "then ask again.")
+                return
+            self.pipeline_chat_widget.add_assistant_message(
+                "Starting " + pipeline_name + ". Progress shows below and "
+                "in the Log tab.")
+            self.start_pipeline_run(pipeline_name, "pipeline")
+        elif action_name == "view_pipeline":
+            self.view_pipeline(pipeline_name)
+        elif action_name == "delete_pipeline":
+            self.pipeline_pending_delete_name = pipeline_name
+            self.pipeline_chat_widget.add_assistant_message(
+                "Delete " + pipeline_name + "? Type yes to confirm.")
+        elif action_name == "generate_scheduler":
+            self.handle_generate_scheduler_action(
+                pipeline_name, action_dictionary)
+
+    def handle_pipeline_delete_confirmation(self, message_text):
+        """Resolve a pending chat deletion: only a typed yes deletes.
+
+        :param message_text: The user's reply to the delete confirmation.
+        :type message_text: str
+        """
+        pending_name = self.pipeline_pending_delete_name
+        self.pipeline_pending_delete_name = None
+
+        if message_text.strip().lower() not in ("yes", "y"):
+            self.pipeline_chat_widget.add_assistant_message(
+                "Okay, I left " + pending_name + " alone.")
+            return
+        if self.pipeline_run_active and self.running_pipeline_name == pending_name:
+            self.pipeline_chat_widget.add_assistant_message(
+                "That pipeline is currently running. Wait for it to finish, "
+                "then ask again.")
+            return
+
+        if self.perform_pipeline_deletion(pending_name):
+            self.pipeline_chat_widget.add_assistant_message(
+                "Deleted " + pending_name + ".")
+        else:
+            self.pipeline_chat_widget.add_error_message(
+                "Could not delete " + pending_name + ". See the Log tab "
+                "for details.")
+
+    def handle_generate_scheduler_action(self, pipeline_name, action_dictionary):
+        """Generate a scheduler script from a confirmed chat action.
+
+        Missing or invalid schedule, day, or time details produce a
+        question bubble instead of guessed values. On success the scheduler
+        form is synced to the generated values and the script path is
+        reported in the chat.
+
+        :param pipeline_name: The validated saved pipeline name.
+        :type pipeline_name: str
+        :param action_dictionary: The validated generate_scheduler action.
+        :type action_dictionary: dict
+        """
+        schedule_value = action_dictionary.get("schedule", "").strip().capitalize()
+        day_value = action_dictionary.get("day", "").strip()
+        time_value = action_dictionary.get("time", "").strip()
+
+        missing_details = []
+        if schedule_value not in self.scheduler_schedule_types:
+            missing_details.append("the schedule (Daily, Weekly, or Monthly)")
+        elif schedule_value == "Weekly":
+            day_value = day_value.capitalize()
+            if day_value not in self.weekday_names:
+                missing_details.append("the weekday")
+        elif schedule_value == "Monthly":
+            if not day_value.isdigit() or not 1 <= int(day_value) <= 28:
+                missing_details.append("the day of the month (1 to 28)")
+        else:
+            day_value = "-"
+
+        parsed_time = QTime.fromString(time_value, "HH:mm")
+        if not parsed_time.isValid():
+            parsed_time = QTime.fromString(time_value, "H:mm")
+        if parsed_time.isValid():
+            time_value = parsed_time.toString("HH:mm")
+        else:
+            missing_details.append("the time as HH:MM")
+
+        if missing_details:
+            self.pipeline_chat_widget.add_assistant_message(
+                "To generate the scheduler script for " + pipeline_name
+                + " I still need " + " and ".join(missing_details) + ".")
+            return
+
+        pipeline_index = self.scheduler_pipeline_combo.findText(pipeline_name)
+        if pipeline_index >= 0:
+            self.scheduler_pipeline_combo.setCurrentIndex(pipeline_index)
+        self.scheduler_schedule_combo.setCurrentText(schedule_value)
+        day_index = self.scheduler_day_combo.findText(day_value)
+        if day_index >= 0:
+            self.scheduler_day_combo.setCurrentIndex(day_index)
+        self.scheduler_time_edit.setTime(parsed_time)
+
+        try:
+            scheduler_script_path = self.pipeline_manager.generate_scheduler_script(
+                pipeline_name, schedule_value, day_value, time_value)
+        except Exception as scheduler_error:
+            self.append_log(
+                "Error: Scheduler script generation failed: "
+                + str(scheduler_error))
+            self.pipeline_chat_widget.add_error_message(
+                "Scheduler script generation failed: " + str(scheduler_error))
+            return
+
+        self.append_log("Scheduler script written: " + scheduler_script_path)
+        self.pipeline_chat_widget.add_assistant_message(
+            "Scheduler script written: " + scheduler_script_path + "\n"
+            "Register it with Windows Task Scheduler or cron; setup notes "
+            "are at the bottom of the script.")
+
+    def build_fetch_tab(self):
+        """Build the Fetch tab: scoped chat on top, manual controls below.
+
+        The chat is scoped to imagery searching: a confirmed search_scenes
+        action fills the manual form, expands it, and triggers the existing
+        search. The manual controls section is collapsed by default and
+        carries the search form (source dropdown, area field, date range
+        defaulting to today minus nine days through today minus two days,
+        cloud cover spinbox, Search Scenes button), the scrollable results
+        list, and the Download Selected button with its progress bar. Search
         and download both run on QThread workers so the QGIS UI never freezes.
 
-        :returns: A QWidget holding the Fetch tab controls.
+        :returns: A QWidget holding the Fetch tab chat and controls.
         :rtype: QWidget
         """
         fetch_tab_widget = QWidget()
         fetch_tab_layout = QVBoxLayout(fetch_tab_widget)
+
+        self.fetch_chat_widget = ChatWidget(scope="fetch")
+        self.fetch_chat_widget.message_sent.connect(
+            partial(self.on_scoped_message_sent, "fetch"))
+        self.fetch_chat_widget.new_chat_requested.connect(
+            partial(self.on_scoped_new_chat_requested, "fetch"))
+        self.scoped_chat_widgets["fetch"] = self.fetch_chat_widget
+        fetch_tab_layout.addWidget(self.fetch_chat_widget, 1)
+
+        self.fetch_manual_toggle_button = QToolButton()
+        self.fetch_manual_toggle_button.setText("Manual controls")
+        self.fetch_manual_toggle_button.setCheckable(True)
+        self.fetch_manual_toggle_button.setChecked(False)
+        self.fetch_manual_toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.fetch_manual_toggle_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        fetch_tab_layout.addWidget(self.fetch_manual_toggle_button)
+
+        self.fetch_manual_container = QWidget()
+        self.fetch_manual_container.setVisible(False)
+        self.fetch_manual_toggle_button.toggled.connect(
+            partial(self.on_manual_section_toggled,
+                    self.fetch_manual_toggle_button,
+                    self.fetch_manual_container))
+        manual_section_layout = QVBoxLayout(self.fetch_manual_container)
+        manual_section_layout.setContentsMargins(0, 0, 0, 0)
+        fetch_tab_layout.addWidget(self.fetch_manual_container, 2)
 
         search_form_layout = QFormLayout()
 
@@ -648,15 +1415,15 @@ class GeoGenieDockPanel(QDockWidget):
         self.fetch_cloud_spinbox.setSuffix(" %")
         search_form_layout.addRow("Cloud cover max:", self.fetch_cloud_spinbox)
 
-        fetch_tab_layout.addLayout(search_form_layout)
+        manual_section_layout.addLayout(search_form_layout)
 
         self.fetch_search_button = QPushButton("Search Scenes")
         self.fetch_search_button.clicked.connect(self.start_scene_search)
-        fetch_tab_layout.addWidget(self.fetch_search_button)
+        manual_section_layout.addWidget(self.fetch_search_button)
 
         self.fetch_status_label = QLabel("")
         self.fetch_status_label.setWordWrap(True)
-        fetch_tab_layout.addWidget(self.fetch_status_label)
+        manual_section_layout.addWidget(self.fetch_status_label)
 
         results_scroll_area = QScrollArea()
         results_scroll_area.setWidgetResizable(True)
@@ -665,16 +1432,16 @@ class GeoGenieDockPanel(QDockWidget):
         self.fetch_results_layout = QVBoxLayout(self.fetch_results_container)
         self.fetch_results_layout.addStretch(1)
         results_scroll_area.setWidget(self.fetch_results_container)
-        fetch_tab_layout.addWidget(results_scroll_area, 1)
+        manual_section_layout.addWidget(results_scroll_area, 1)
 
         self.fetch_overall_progress_bar = QProgressBar()
         self.fetch_overall_progress_bar.setVisible(False)
-        fetch_tab_layout.addWidget(self.fetch_overall_progress_bar)
+        manual_section_layout.addWidget(self.fetch_overall_progress_bar)
 
         self.fetch_download_button = QPushButton("Download Selected")
         self.fetch_download_button.clicked.connect(self.start_scene_download)
         self.fetch_download_button.setEnabled(False)
-        fetch_tab_layout.addWidget(self.fetch_download_button)
+        manual_section_layout.addWidget(self.fetch_download_button)
 
         return fetch_tab_widget
 
@@ -762,6 +1529,11 @@ class GeoGenieDockPanel(QDockWidget):
                 "No scenes found. Try a wider date range or higher cloud limit.",
                 is_error=False)
             self.append_log("Scene search returned no results.")
+            if self.fetch_chat_search_pending:
+                self.fetch_chat_search_pending = False
+                self.fetch_chat_widget.add_assistant_message(
+                    "No scenes found. Try a wider date range or a higher "
+                    "cloud limit.")
             return
 
         for scene_index, scene in enumerate(found_scenes):
@@ -800,6 +1572,11 @@ class GeoGenieDockPanel(QDockWidget):
             "Found " + str(len(found_scenes)) + " scenes. Select scenes and "
             "click Download Selected.", is_error=False)
         self.append_log("Scene search returned " + str(len(found_scenes)) + " results.")
+        if self.fetch_chat_search_pending:
+            self.fetch_chat_search_pending = False
+            self.fetch_chat_widget.add_assistant_message(
+                "Found " + str(len(found_scenes))
+                + " scenes — select below to download.")
 
     def on_scene_search_error(self, error_message):
         """Surface a scene search failure in the Fetch status label and Log tab.
@@ -809,6 +1586,9 @@ class GeoGenieDockPanel(QDockWidget):
         """
         self.restore_search_button()
         self.set_fetch_status(error_message, is_error=True)
+        if self.fetch_chat_search_pending:
+            self.fetch_chat_search_pending = False
+            self.fetch_chat_widget.add_error_message(error_message)
 
     def start_scene_download(self):
         """Download the checked scenes on a background worker into the output path.
@@ -925,21 +1705,53 @@ class GeoGenieDockPanel(QDockWidget):
         self.append_log("All selected downloads finished.")
 
     def build_analyze_tab(self):
-        """Build the Analyze tab: input pickers, analysis choice, results card.
+        """Build the Analyze tab: scoped chat on top, manual controls below.
 
-        The input dropdown lists the current project's raster layers plus any
-        files added through Browse. The analysis dropdown offers NDVI, NDWI,
-        and SAR flood detection, with LULC and change detection listed but
-        deferred to a later version. After a run the results group shows the
-        statistics and the classification group carries the AI suggestion
-        card with Use AI Values and Set Manually flows. All heavy work runs
-        on QThread workers with progress streamed to the Log tab.
+        The chat is scoped to running analyses: a confirmed run_analysis
+        action resolves the target layer (newest raster, name match, or a
+        numbered chat choice) and drives the existing analysis flow, with a
+        chat bubble summarizing the result stats. The manual controls
+        section is collapsed by default. Its input dropdown lists the
+        current project's raster layers plus any files added through Browse.
+        The analysis dropdown offers NDVI, NDWI, and SAR flood detection,
+        with LULC and change detection listed but deferred to a later
+        version. After a run the results group shows the statistics and the
+        classification group carries the AI suggestion card with Use AI
+        Values and Set Manually flows. All heavy work runs on QThread
+        workers with progress streamed to the Log tab.
 
-        :returns: A QWidget holding the Analyze tab controls.
+        :returns: A QWidget holding the Analyze tab chat and controls.
         :rtype: QWidget
         """
         analyze_tab_widget = QWidget()
         analyze_tab_layout = QVBoxLayout(analyze_tab_widget)
+
+        self.analyze_chat_widget = ChatWidget(scope="analyze")
+        self.analyze_chat_widget.message_sent.connect(
+            partial(self.on_scoped_message_sent, "analyze"))
+        self.analyze_chat_widget.new_chat_requested.connect(
+            partial(self.on_scoped_new_chat_requested, "analyze"))
+        self.scoped_chat_widgets["analyze"] = self.analyze_chat_widget
+        analyze_tab_layout.addWidget(self.analyze_chat_widget, 1)
+
+        self.analyze_manual_toggle_button = QToolButton()
+        self.analyze_manual_toggle_button.setText("Manual controls")
+        self.analyze_manual_toggle_button.setCheckable(True)
+        self.analyze_manual_toggle_button.setChecked(False)
+        self.analyze_manual_toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.analyze_manual_toggle_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        analyze_tab_layout.addWidget(self.analyze_manual_toggle_button)
+
+        self.analyze_manual_container = QWidget()
+        self.analyze_manual_container.setVisible(False)
+        self.analyze_manual_toggle_button.toggled.connect(
+            partial(self.on_manual_section_toggled,
+                    self.analyze_manual_toggle_button,
+                    self.analyze_manual_container))
+        manual_section_layout = QVBoxLayout(self.analyze_manual_container)
+        manual_section_layout.setContentsMargins(0, 0, 0, 0)
+        analyze_tab_layout.addWidget(self.analyze_manual_container, 2)
 
         input_form_layout = QFormLayout()
 
@@ -981,15 +1793,15 @@ class GeoGenieDockPanel(QDockWidget):
         self.analyze_before_row = before_row_widget
         input_form_layout.addRow(self.analyze_before_label, before_row_widget)
 
-        analyze_tab_layout.addLayout(input_form_layout)
+        manual_section_layout.addLayout(input_form_layout)
 
         self.analyze_run_button = QPushButton("Run Analysis")
         self.analyze_run_button.clicked.connect(self.run_analysis)
-        analyze_tab_layout.addWidget(self.analyze_run_button)
+        manual_section_layout.addWidget(self.analyze_run_button)
 
         self.analyze_status_label = QLabel("")
         self.analyze_status_label.setWordWrap(True)
-        analyze_tab_layout.addWidget(self.analyze_status_label)
+        manual_section_layout.addWidget(self.analyze_status_label)
 
         results_scroll_area = QScrollArea()
         results_scroll_area.setWidgetResizable(True)
@@ -1044,7 +1856,7 @@ class GeoGenieDockPanel(QDockWidget):
 
         results_container_layout.addStretch(1)
         results_scroll_area.setWidget(results_container)
-        analyze_tab_layout.addWidget(results_scroll_area, 1)
+        manual_section_layout.addWidget(results_scroll_area, 1)
 
         self.populate_analyze_layer_combos()
         self.on_analysis_type_changed(self.analyze_type_combo.currentText())
@@ -1291,6 +2103,11 @@ class GeoGenieDockPanel(QDockWidget):
             "Analysis finished. Review the result, then classify it.",
             is_error=False)
         self.append_log("Analysis finished: " + analysis_type + " | " + str(result_stats))
+        if self.analyze_chat_run_pending:
+            self.analyze_chat_run_pending = False
+            self.analyze_chat_widget.add_assistant_message(
+                "Analysis finished.\n" + results_text
+                + "\nClassify the result from the controls below.")
 
     def on_analysis_error(self, error_message):
         """Surface an analysis failure in the status label and Log tab.
@@ -1300,6 +2117,9 @@ class GeoGenieDockPanel(QDockWidget):
         """
         self.restore_analyze_run_button()
         self.set_analyze_status(error_message, is_error=True)
+        if self.analyze_chat_run_pending:
+            self.analyze_chat_run_pending = False
+            self.analyze_chat_widget.add_error_message(error_message)
 
     def start_ai_suggestion(self):
         """Request classification breakpoints from the AI for the last result.
@@ -1537,18 +2357,30 @@ class GeoGenieDockPanel(QDockWidget):
         self.set_analyze_status(error_message, is_error=True)
 
     def build_pipeline_tab(self):
-        """Build the Pipeline tab: saved pipeline list plus scheduler generator.
+        """Build the Pipeline tab: scoped chat on top, pipeline list below.
 
-        The top half lists saved pipelines with Run, View, and Delete buttons
-        per row and a Refresh button. The bottom half generates a standalone
-        scheduler script the user registers with Windows Task Scheduler or
-        cron; GeoGenie never schedules anything itself.
+        The chat is scoped to managing saved pipelines: confirmed actions
+        run, view, or delete a pipeline or generate a scheduler script,
+        driving the existing methods. Deleting always confirms in chat
+        first. The list below stays always visible with Run, View, Edit
+        Layout, and Delete buttons per row and a Refresh button, and the
+        scheduler script generator sits at the bottom; the user registers
+        the script with Windows Task Scheduler or cron, GeoGenie never
+        schedules anything itself.
 
-        :returns: A QWidget holding the Pipeline tab controls.
+        :returns: A QWidget holding the Pipeline tab chat and controls.
         :rtype: QWidget
         """
         pipeline_tab_widget = QWidget()
         pipeline_tab_layout = QVBoxLayout(pipeline_tab_widget)
+
+        self.pipeline_chat_widget = ChatWidget(scope="pipeline")
+        self.pipeline_chat_widget.message_sent.connect(
+            partial(self.on_scoped_message_sent, "pipeline"))
+        self.pipeline_chat_widget.new_chat_requested.connect(
+            partial(self.on_scoped_new_chat_requested, "pipeline"))
+        self.scoped_chat_widgets["pipeline"] = self.pipeline_chat_widget
+        pipeline_tab_layout.addWidget(self.pipeline_chat_widget, 1)
 
         list_heading_layout = QHBoxLayout()
         list_heading_label = QLabel("Saved pipelines:")
@@ -2346,18 +3178,32 @@ class GeoGenieDockPanel(QDockWidget):
         if confirmation != QMessageBox.StandardButton.Yes:
             return
 
+        self.perform_pipeline_deletion(pipeline_name)
+
+    def perform_pipeline_deletion(self, pipeline_name):
+        """Delete a pipeline's files and refresh the list. Confirmation is
+        the caller's responsibility: the list row uses a dialog, the
+        pipeline chat a typed yes.
+
+        :param pipeline_name: The pipeline name (file stem) to delete.
+        :type pipeline_name: str
+
+        :returns: Whether the deletion succeeded.
+        :rtype: bool
+        """
         try:
             removed_paths = self.pipeline_manager.delete_pipeline(pipeline_name)
         except OSError as delete_error:
             self.show_error(
                 "Could not delete pipeline " + pipeline_name + ": " + str(delete_error))
-            return
+            return False
 
         for removed_path in removed_paths:
             self.append_log("Deleted: " + removed_path)
         if self.last_generated_pipeline_name == pipeline_name:
             self.last_generated_pipeline_name = None
         self.refresh_pipeline_list()
+        return True
 
     def on_schedule_type_changed(self, schedule_type):
         """Repopulate the day dropdown to match the selected schedule type.

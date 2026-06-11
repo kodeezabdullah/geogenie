@@ -22,6 +22,7 @@
 """
 
 import json
+from functools import partial
 
 import requests
 
@@ -127,6 +128,151 @@ class AICore:
         "which a pixel counts as flooded (a negative number, typically "
         "around -3), labelled flooded."
     )
+
+    fetch_chat_system_prompt = (
+        "You are GeoGenie's Fetch assistant inside QGIS. You only help with "
+        "searching for satellite imagery scenes; downloading happens from the "
+        "result rows the user already sees. You must reply with ONLY a JSON "
+        "object each turn and nothing else: no prose outside the JSON, no "
+        "markdown code fences.\n"
+        "\n"
+        "Each reply is exactly one of these three JSON shapes:\n"
+        "  {\"type\": \"question\", \"message\": \"...\"} when one essential "
+        "detail is still missing, like the area. Ask at most one short, "
+        "friendly question per turn.\n"
+        "  {\"type\": \"action\", \"message\": \"<one-line summary of the "
+        "search>\", \"action\": {...}} when the request is a scene search "
+        "you can run.\n"
+        "  {\"type\": \"redirect\", \"message\": \"<friendly note that this "
+        "belongs in the Chat tab>\"} when the request is out of scope.\n"
+        "\n"
+        "The action object must contain exactly these keys:\n"
+        "  action_name: always \"search_scenes\"\n"
+        "  source: one of \"Sentinel-2\", \"Sentinel-1\", \"Landsat-8/9\", "
+        "\"ASTER\"\n"
+        "  area: the area of interest as a string\n"
+        "  days_back: integer length of the search window in days\n"
+        "  offset_days: integer days back from today where the window ends\n"
+        "  cloud_max: integer maximum acceptable cloud cover percent\n"
+        "\n"
+        "Defaults when the user does not imply otherwise: days_back 7, "
+        "offset_days 2, cloud_max 30. Pick the source silently from the "
+        "task: optical, vegetation, or general imagery use Sentinel-2; "
+        "radar, SAR, or flood imagery use Sentinel-1; urban or land cover "
+        "imagery uses Landsat-8/9; elevation or DEM data uses ASTER.\n"
+        "\n"
+        "Scope boundaries: you handle searching and downloading satellite "
+        "imagery only. Anything about running analyses such as NDVI, NDWI, "
+        "or flood detection, about pipelines, full workflows, scheduling, or "
+        "map export is out of scope and must get a redirect reply pointing "
+        "the user to the Chat tab. Never mention model names or internal "
+        "tooling."
+    )
+
+    analyze_chat_system_prompt = (
+        "You are GeoGenie's Analyze assistant inside QGIS. You only help "
+        "with running NDVI, NDWI, or SAR flood analyses on raster layers "
+        "already loaded in the project. You must reply with ONLY a JSON "
+        "object each turn and nothing else: no prose outside the JSON, no "
+        "markdown code fences.\n"
+        "\n"
+        "Each reply is exactly one of these three JSON shapes:\n"
+        "  {\"type\": \"question\", \"message\": \"...\"} when one essential "
+        "detail is still missing. Ask at most one short, friendly question "
+        "per turn.\n"
+        "  {\"type\": \"action\", \"message\": \"<one-line summary of the "
+        "analysis>\", \"action\": {...}} when the request is an analysis "
+        "you can run.\n"
+        "  {\"type\": \"redirect\", \"message\": \"<friendly note that this "
+        "belongs in the Chat tab>\"} when the request is out of scope.\n"
+        "\n"
+        "The action object must contain exactly these keys:\n"
+        "  action_name: always \"run_analysis\"\n"
+        "  analysis: one of \"ndvi\", \"ndwi\", \"flood\"\n"
+        "  layer_hint: a distinctive fragment of the target layer name, or "
+        "\"newest\" for the most recently added raster, or \"ask\" when the "
+        "user must pick from a list\n"
+        "\n"
+        "The currently loaded raster layer names are listed at the end of "
+        "this prompt. When the user's wording clearly points at one of them "
+        "put a distinctive fragment of that name in layer_hint. When the "
+        "user asks for the newest or latest layer use \"newest\". When you "
+        "cannot tell which layer is meant use \"ask\"; never guess between "
+        "several plausible layers.\n"
+        "\n"
+        "Scope boundaries: you handle running NDVI, NDWI, and flood "
+        "analyses on loaded rasters only. Anything about searching or "
+        "downloading imagery, about pipelines, full workflows, scheduling, "
+        "or map export is out of scope and must get a redirect reply "
+        "pointing the user to the Chat tab. Never mention model names or "
+        "internal tooling."
+    )
+
+    pipeline_chat_system_prompt = (
+        "You are GeoGenie's Pipeline assistant inside QGIS. You only help "
+        "with managing the user's saved pipelines: running one, viewing its "
+        "code, deleting one, or generating a scheduler script for one. You "
+        "must reply with ONLY a JSON object each turn and nothing else: no "
+        "prose outside the JSON, no markdown code fences.\n"
+        "\n"
+        "Each reply is exactly one of these three JSON shapes:\n"
+        "  {\"type\": \"question\", \"message\": \"...\"} when one essential "
+        "detail is still missing. Ask at most one short, friendly question "
+        "per turn.\n"
+        "  {\"type\": \"action\", \"message\": \"<one-line summary of the "
+        "action>\", \"action\": {...}} when the request is a pipeline "
+        "action you can run.\n"
+        "  {\"type\": \"redirect\", \"message\": \"<friendly note that this "
+        "belongs in the Chat tab>\"} when the request is out of scope.\n"
+        "\n"
+        "The action object must contain these keys:\n"
+        "  action_name: one of \"run_pipeline\", \"view_pipeline\", "
+        "\"delete_pipeline\", \"generate_scheduler\"\n"
+        "  pipeline_name: the exact name of one saved pipeline from the "
+        "list at the end of this prompt\n"
+        "For generate_scheduler the action must also contain:\n"
+        "  schedule: one of \"Daily\", \"Weekly\", \"Monthly\"\n"
+        "  day: the weekday name for Weekly, a day of month from 1 to 28 "
+        "for Monthly, or \"-\" for Daily\n"
+        "  time: the run time as \"HH:MM\" in 24 hour form\n"
+        "\n"
+        "The saved pipeline names are listed at the end of this prompt. "
+        "Resolve loose references like \"the lahore one\" to the matching "
+        "saved name yourself; when no saved pipeline matches, or several "
+        "match, ask one short question instead. For generate_scheduler, "
+        "when the user has not given the schedule, the day, or the time, "
+        "reply with a question asking for the missing detail; never guess "
+        "schedule values.\n"
+        "\n"
+        "Scope boundaries: you handle running, viewing, deleting, and "
+        "scheduling saved pipelines only. Anything about creating a new "
+        "pipeline, searching or downloading imagery, running analyses, full "
+        "workflows, or map export is out of scope and must get a redirect "
+        "reply pointing the user to the Chat tab. Never mention model names "
+        "or internal tooling."
+    )
+
+    fetch_action_source_names = [
+        "Sentinel-2",
+        "Sentinel-1",
+        "Landsat-8/9",
+        "ASTER",
+    ]
+
+    analyze_action_analysis_names = ["ndvi", "ndwi", "flood"]
+
+    pipeline_action_names = [
+        "run_pipeline",
+        "view_pipeline",
+        "delete_pipeline",
+        "generate_scheduler",
+    ]
+
+    scoped_chat_system_prompts = {
+        "fetch": fetch_chat_system_prompt,
+        "analyze": analyze_chat_system_prompt,
+        "pipeline": pipeline_chat_system_prompt,
+    }
 
     required_plan_keys = [
         "source",
@@ -358,22 +504,227 @@ class AICore:
         raise ValueError(
             "The reply type must be question or plan, got: " + str(reply_type))
 
-    def chat_turn(self, conversation_history, log_callback=None):
+    def coerce_action_integer(self, action_dictionary, key_name, default_value):
+        """Read an action key as an integer, falling back to a default.
+
+        :param action_dictionary: The action object from a scoped reply.
+        :type action_dictionary: dict
+        :param key_name: The key to read.
+        :type key_name: str
+        :param default_value: The value used when the key is absent.
+        :type default_value: int
+
+        :returns: The integer value.
+        :rtype: int
+
+        :raises ValueError: When the present value is not an integer.
+        """
+        raw_value = action_dictionary.get(key_name, default_value)
+        try:
+            return int(raw_value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "The action key " + key_name + " must be an integer, got: "
+                + str(raw_value))
+
+    def validate_fetch_action(self, action_dictionary):
+        """Validate a fetch scope search_scenes action object.
+
+        :param action_dictionary: The action object from the reply.
+        :type action_dictionary: dict
+
+        :returns: The validated action with normalized source and integers.
+        :rtype: dict
+
+        :raises ValueError: When the action shape is malformed.
+        """
+        if action_dictionary.get("action_name") != "search_scenes":
+            raise ValueError(
+                "The fetch action_name must be search_scenes, got: "
+                + str(action_dictionary.get("action_name")))
+
+        raw_source = str(action_dictionary.get("source", "")).strip()
+        matched_source = None
+        for candidate_source in self.fetch_action_source_names:
+            if candidate_source.lower() == raw_source.lower():
+                matched_source = candidate_source
+        if matched_source is None:
+            raise ValueError(
+                "The fetch action source must be one of "
+                + ", ".join(self.fetch_action_source_names) + ", got: "
+                + raw_source)
+
+        area_name = str(action_dictionary.get("area", "")).strip()
+        if not area_name:
+            raise ValueError("The fetch action is missing the area.")
+
+        days_back = self.coerce_action_integer(action_dictionary, "days_back", 7)
+        offset_days = self.coerce_action_integer(action_dictionary, "offset_days", 2)
+        cloud_max = self.coerce_action_integer(action_dictionary, "cloud_max", 30)
+
+        return {
+            "action_name": "search_scenes",
+            "source": matched_source,
+            "area": area_name,
+            "days_back": max(1, days_back),
+            "offset_days": max(0, offset_days),
+            "cloud_max": max(0, min(100, cloud_max)),
+        }
+
+    def validate_analyze_action(self, action_dictionary):
+        """Validate an analyze scope run_analysis action object.
+
+        :param action_dictionary: The action object from the reply.
+        :type action_dictionary: dict
+
+        :returns: The validated action with a lowercase analysis name.
+        :rtype: dict
+
+        :raises ValueError: When the action shape is malformed.
+        """
+        if action_dictionary.get("action_name") != "run_analysis":
+            raise ValueError(
+                "The analyze action_name must be run_analysis, got: "
+                + str(action_dictionary.get("action_name")))
+
+        analysis_name = str(action_dictionary.get("analysis", "")).strip().lower()
+        if analysis_name not in self.analyze_action_analysis_names:
+            raise ValueError(
+                "The analyze action analysis must be one of "
+                + ", ".join(self.analyze_action_analysis_names) + ", got: "
+                + analysis_name)
+
+        layer_hint = str(action_dictionary.get("layer_hint", "")).strip()
+        if not layer_hint:
+            layer_hint = "ask"
+
+        return {
+            "action_name": "run_analysis",
+            "analysis": analysis_name,
+            "layer_hint": layer_hint,
+        }
+
+    def validate_pipeline_action(self, action_dictionary):
+        """Validate a pipeline scope action object.
+
+        :param action_dictionary: The action object from the reply.
+        :type action_dictionary: dict
+
+        :returns: The validated action; scheduler keys are carried through
+            as stripped strings (possibly empty) for the UI to question.
+        :rtype: dict
+
+        :raises ValueError: When the action shape is malformed.
+        """
+        action_name = action_dictionary.get("action_name")
+        if action_name not in self.pipeline_action_names:
+            raise ValueError(
+                "The pipeline action_name must be one of "
+                + ", ".join(self.pipeline_action_names) + ", got: "
+                + str(action_name))
+
+        pipeline_name = str(action_dictionary.get("pipeline_name", "")).strip()
+        if not pipeline_name:
+            raise ValueError("The pipeline action is missing pipeline_name.")
+
+        validated_action = {
+            "action_name": action_name,
+            "pipeline_name": pipeline_name,
+        }
+        if action_name == "generate_scheduler":
+            validated_action["schedule"] = str(
+                action_dictionary.get("schedule", "")).strip()
+            validated_action["day"] = str(
+                action_dictionary.get("day", "")).strip()
+            validated_action["time"] = str(
+                action_dictionary.get("time", "")).strip()
+        return validated_action
+
+    def extract_scoped_chat_dictionary(self, response_text, scope):
+        """Parse and validate one scoped chat turn reply out of raw model text.
+
+        The reply must be a JSON object whose type is "question" with a
+        non-empty message, "redirect" with a message, or "action" with a
+        one-line message and an action object valid for the scope.
+
+        :param response_text: The raw text returned by the model.
+        :type response_text: str
+        :param scope: One of "fetch", "analyze", or "pipeline".
+        :type scope: str
+
+        :returns: The validated reply with type, message, and for action
+            replies a validated action dictionary.
+        :rtype: dict
+
+        :raises ValueError: When the reply shape or the action is malformed.
+        """
+        reply_dictionary = self.extract_json_object(response_text)
+
+        reply_type = reply_dictionary.get("type")
+        reply_message = str(reply_dictionary.get("message", "")).strip()
+
+        if reply_type == "question":
+            if not reply_message:
+                raise ValueError("The question reply has an empty message.")
+            return {"type": "question", "message": reply_message}
+
+        if reply_type == "redirect":
+            if not reply_message:
+                reply_message = (
+                    "That request is better handled in the Chat tab.")
+            return {"type": "redirect", "message": reply_message}
+
+        if reply_type == "action":
+            action_dictionary = reply_dictionary.get("action")
+            if not isinstance(action_dictionary, dict):
+                raise ValueError("The action reply has no action object.")
+            if scope == "fetch":
+                validated_action = self.validate_fetch_action(action_dictionary)
+            elif scope == "analyze":
+                validated_action = self.validate_analyze_action(action_dictionary)
+            elif scope == "pipeline":
+                validated_action = self.validate_pipeline_action(action_dictionary)
+            else:
+                raise ValueError("Unknown scoped chat scope: " + str(scope))
+            if not reply_message:
+                reply_message = "Here is what I will do."
+            return {
+                "type": "action",
+                "message": reply_message,
+                "action": validated_action,
+            }
+
+        raise ValueError(
+            "The reply type must be question, action, or redirect, got: "
+            + str(reply_type))
+
+    def chat_turn(self, conversation_history, scope="general",
+                  scope_context=None, log_callback=None):
         """Run one chat turn over the conversation and return the reply dict.
 
         The history is capped at the last 12 messages. When the cap leaves an
         assistant message first it is dropped so the conversation sent to the
-        model always alternates starting from a user message.
+        model always alternates starting from a user message. The general
+        scope drives the full plan conversation; the fetch, analyze, and
+        pipeline scopes use their own system prompts and return question,
+        action, or redirect replies.
 
         :param conversation_history: Messages as dicts with role and content,
             alternating user and assistant, oldest first.
         :type conversation_history: list
+        :param scope: One of "general", "fetch", "analyze", or "pipeline".
+        :type scope: str
+        :param scope_context: Optional light context text appended to a
+            scoped system prompt, like the loaded raster layer names.
+        :type scope_context: str
         :param log_callback: Optional callable receiving one log line per
             model failure.
         :type log_callback: callable
 
-        :returns: The validated chat reply: {"type": "question", "message":
-            ...} or {"type": "plan", "message": ..., "plan": {...}}.
+        :returns: The validated chat reply. General scope: {"type":
+            "question", ...} or {"type": "plan", ..., "plan": {...}}. Scoped:
+            {"type": "question"|"redirect", ...} or {"type": "action", ...,
+            "action": {...}}.
         :rtype: dict
 
         :raises NoApiKeyError: When no API key is stored.
@@ -383,11 +734,21 @@ class AICore:
         while capped_history and capped_history[0].get("role") != "user":
             del capped_history[0]
 
-        messages = [{"role": "system", "content": self.chat_system_prompt}]
+        if scope in self.scoped_chat_system_prompts:
+            system_prompt = self.scoped_chat_system_prompts[scope]
+            if scope_context:
+                system_prompt = system_prompt + "\n\n" + str(scope_context)
+            extract_function = partial(
+                self.extract_scoped_chat_dictionary, scope=scope)
+        else:
+            system_prompt = self.chat_system_prompt
+            extract_function = self.extract_chat_dictionary
+
+        messages = [{"role": "system", "content": system_prompt}]
         messages.extend(capped_history)
 
         return self.request_with_fallback(
-            messages, self.extract_chat_dictionary, log_callback)
+            messages, extract_function, log_callback)
 
     def extract_classification_dictionary(self, response_text):
         """Parse a classification suggestion out of raw model response text.
@@ -491,7 +852,8 @@ class ChatWorker(QThread):
     api_key_missing = pyqtSignal()
     log_line = pyqtSignal(str)
 
-    def __init__(self, conversation_history, ai_core=None, parent=None):
+    def __init__(self, conversation_history, ai_core=None, scope="general",
+                 scope_context=None, parent=None):
         """Construct the worker.
 
         :param conversation_history: Messages as dicts with role and content,
@@ -501,9 +863,16 @@ class ChatWorker(QThread):
         :param ai_core: Optional shared AICore. A new one is created when
             none is supplied.
         :type ai_core: AICore
+        :param scope: One of "general", "fetch", "analyze", or "pipeline".
+        :type scope: str
+        :param scope_context: Optional light context text appended to a
+            scoped system prompt.
+        :type scope_context: str
         """
         super(ChatWorker, self).__init__(parent)
         self.conversation_history = list(conversation_history)
+        self.scope = scope
+        self.scope_context = scope_context
         if ai_core is None:
             self.ai_core = AICore()
         else:
@@ -514,6 +883,8 @@ class ChatWorker(QThread):
         try:
             reply_dictionary = self.ai_core.chat_turn(
                 self.conversation_history,
+                scope=self.scope,
+                scope_context=self.scope_context,
                 log_callback=self.log_line.emit)
             self.finished.emit(reply_dictionary)
         except NoApiKeyError:
