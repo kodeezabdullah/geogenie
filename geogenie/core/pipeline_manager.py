@@ -179,16 +179,803 @@ class PipelineManager:
         except (TypeError, ValueError):
             return default_value
 
+    def credential_profile_for_source(self, source_name):
+        """Return which credential set a plan source needs in generated code.
+
+        :param source_name: The plan source text.
+        :type source_name: str
+
+        :returns: "copernicus" for Sentinel sources, "usgs" for Landsat
+            sources, or an empty string when no embedded download needs
+            credentials (ASTER and unrecognised sources fall back to manual
+            archive placement).
+        :rtype: str
+        """
+        lowered_source = str(source_name).lower()
+        if "sentinel" in lowered_source:
+            return "copernicus"
+        if "landsat" in lowered_source:
+            return "usgs"
+        return ""
+
+    def normalize_osm_layer_names(self, osm_layers_list):
+        """Map free text plan OSM layer names onto the supported kinds.
+
+        Roads, buildings, water, and boundary are recognised through keyword
+        containment; anything else passes through lowercased so the generated
+        script can print a clear unsupported-layer note at run time.
+
+        :param osm_layers_list: The osm_layers values from the plan.
+        :type osm_layers_list: list
+
+        :returns: Deduplicated normalised layer names in request order.
+        :rtype: list
+        """
+        normalized_names = []
+        for osm_layer_item in osm_layers_list:
+            lowered_item = str(osm_layer_item).lower()
+            if ("road" in lowered_item or "street" in lowered_item
+                    or "highway" in lowered_item):
+                normalized_name = "roads"
+            elif "building" in lowered_item:
+                normalized_name = "buildings"
+            elif ("water" in lowered_item or "river" in lowered_item
+                    or "lake" in lowered_item):
+                normalized_name = "water"
+            elif "boundar" in lowered_item or "admin" in lowered_item:
+                normalized_name = "boundary"
+            else:
+                normalized_name = lowered_item.strip()
+            if normalized_name and normalized_name not in normalized_names:
+                normalized_names.append(normalized_name)
+        return normalized_names
+
+    def build_credential_parameter_lines(self, credential_profile):
+        """Build the optional embedded credential lines for PARAMETERS.
+
+        For security, no credential values are ever written into the
+        generated script. The EMBEDDED_ constants are always emitted empty;
+        the recommended path is the GEOGENIE_*_USER and GEOGENIE_*_PASSWORD
+        environment variables, which the health check reads first. The
+        comment block tells the user they MAY paste credentials into the
+        empty constants for convenience, with the plain-text trade-off
+        spelled out.
+
+        :param credential_profile: "copernicus", "usgs", or "" for none.
+        :type credential_profile: str
+
+        :returns: The PARAMETERS section lines for the embedded credentials.
+        :rtype: list
+        """
+        if credential_profile == "copernicus":
+            service_label = "Copernicus Data Space"
+            variable_stem = "COPERNICUS"
+        elif credential_profile == "usgs":
+            service_label = "USGS Earth Explorer"
+            variable_stem = "USGS"
+        else:
+            return []
+        return [
+            "",
+            "# --- CREDENTIALS ---------------------------------------------------",
+            "# This pipeline needs your " + service_label + " login.",
+            "# RECOMMENDED: set the GEOGENIE_" + variable_stem + "_USER and",
+            "# GEOGENIE_" + variable_stem + "_PASSWORD environment variables; the",
+            "# health check below reads them first and they keep your secrets out",
+            "# of this file.",
+            "# OPTIONAL: for convenience you MAY paste your credentials into the",
+            "# two constants below instead. If you do, they are stored in this",
+            "# file in PLAIN TEXT, so guard the file accordingly and never commit",
+            "# it to version control.",
+            "EMBEDDED_" + variable_stem + "_USER = \"\"",
+            "EMBEDDED_" + variable_stem + "_PASSWORD = \"\"",
+        ]
+
+    def build_health_check_section_lines(self, credential_profile, section_rule):
+        """Build the HEALTH CHECK section lines for a generated pipeline.
+
+        The section verifies the credentials the embedded download needs
+        (environment variables first, embedded constants as the fallback),
+        that BASE_DIR exists and OUTPUT_DIR can be created, that at least
+        5 GB of disk is free on the output drive, and that the internet is
+        reachable through a socket to 8.8.8.8:53. Any failure prints a clear
+        message and exits with status 1 before any download begins.
+
+        :param credential_profile: "copernicus", "usgs", or "" for none.
+        :type credential_profile: str
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the HEALTH CHECK section.
+        :rtype: list
+        """
+        section_lines = [
+            section_rule,
+            "# HEALTH CHECK",
+            section_rule,
+            "print(\"GEOGENIE_PROGRESS 5 Health check\")",
+            "health_failures = []",
+            "",
+        ]
+        if credential_profile == "copernicus":
+            section_lines.extend([
+                "copernicus_user = os.environ.get(\"GEOGENIE_COPERNICUS_USER\", \"\")",
+                "copernicus_password = os.environ.get(",
+                "    \"GEOGENIE_COPERNICUS_PASSWORD\", \"\")",
+                "if copernicus_user == \"\":",
+                "    copernicus_user = EMBEDDED_COPERNICUS_USER",
+                "if copernicus_password == \"\":",
+                "    copernicus_password = EMBEDDED_COPERNICUS_PASSWORD",
+                "if copernicus_user == \"\" or copernicus_password == \"\":",
+                "    health_failures.append(",
+                "        \"Copernicus credentials are missing. Recommended: set the\"",
+                "        \" GEOGENIE_COPERNICUS_USER and GEOGENIE_COPERNICUS_PASSWORD\"",
+                "        \" environment variables. Alternative: paste them into the\"",
+                "        \" EMBEDDED_COPERNICUS_USER and EMBEDDED_COPERNICUS_PASSWORD\"",
+                "        \" constants in the PARAMETERS section. Then rerun this\"",
+                "        \" pipeline.\")",
+                "",
+            ])
+        elif credential_profile == "usgs":
+            section_lines.extend([
+                "usgs_user = os.environ.get(\"GEOGENIE_USGS_USER\", \"\")",
+                "usgs_password = os.environ.get(\"GEOGENIE_USGS_PASSWORD\", \"\")",
+                "if usgs_user == \"\":",
+                "    usgs_user = EMBEDDED_USGS_USER",
+                "if usgs_password == \"\":",
+                "    usgs_password = EMBEDDED_USGS_PASSWORD",
+                "if usgs_user == \"\" or usgs_password == \"\":",
+                "    health_failures.append(",
+                "        \"USGS credentials are missing. Recommended: set the\"",
+                "        \" GEOGENIE_USGS_USER and GEOGENIE_USGS_PASSWORD environment\"",
+                "        \" variables. Alternative: paste them into the\"",
+                "        \" EMBEDDED_USGS_USER and EMBEDDED_USGS_PASSWORD constants in\"",
+                "        \" the PARAMETERS section. Then rerun this pipeline.\")",
+                "",
+            ])
+        section_lines.extend([
+            "if not os.path.isdir(BASE_DIR):",
+            "    health_failures.append(\"BASE_DIR does not exist: \" + BASE_DIR)",
+            "try:",
+            "    os.makedirs(OUTPUT_DIR, exist_ok=True)",
+            "except OSError as output_dir_error:",
+            "    health_failures.append(",
+            "        \"OUTPUT_DIR could not be created: \" + str(output_dir_error))",
+            "",
+            "if os.path.isdir(OUTPUT_DIR):",
+            "    free_disk_bytes = shutil.disk_usage(OUTPUT_DIR).free",
+            "    if free_disk_bytes < 5 * 1024 * 1024 * 1024:",
+            "        health_failures.append(",
+            "            \"Less than 5 GB free on the output drive: \"",
+            "            + str(free_disk_bytes) + \" bytes available.\")",
+            "",
+            "connection_test_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+            "connection_test_socket.settimeout(5)",
+            "try:",
+            "    connection_test_socket.connect((\"8.8.8.8\", 53))",
+            "except OSError:",
+            "    health_failures.append(",
+            "        \"No internet connection: could not reach 8.8.8.8 on port 53.\")",
+            "finally:",
+            "    connection_test_socket.close()",
+            "",
+            "if health_failures:",
+            "    for failure_message in health_failures:",
+            "        print(\"HEALTH CHECK FAILED: \" + failure_message)",
+            "    sys.exit(1)",
+            "print(\"Health check passed.\")",
+            "",
+        ])
+        return section_lines
+
+    def build_geocode_lines(self):
+        """Build the Nominatim geocoding lines used inside download blocks.
+
+        The lines are indented one level for use inside the
+        "if no product was reused" branch of the DOWNLOAD section. A proper
+        User-Agent is sent per the Nominatim usage policy and the resulting
+        bounding box lands in min/max longitude/latitude variables.
+
+        :returns: The indented geocoding script lines.
+        :rtype: list
+        """
+        return [
+            "    geocode_headers = {",
+            "        \"User-Agent\": \"GeoGenie-Pipeline/1.0 (geospatial automation)\"}",
+            "    try:",
+            "        geocode_response = requests.get(",
+            "            \"https://nominatim.openstreetmap.org/search\",",
+            "            headers=geocode_headers,",
+            "            params={\"q\": AREA, \"format\": \"json\", \"limit\": 1},",
+            "            timeout=30)",
+            "        geocode_response.raise_for_status()",
+            "    except requests.RequestException as geocode_error:",
+            "        print(\"Could not reach the OpenStreetMap geocoder: \"",
+            "              + str(geocode_error))",
+            "        sys.exit(1)",
+            "    geocode_results = geocode_response.json()",
+            "    if not geocode_results:",
+            "        print(\"No location matched AREA: \" + AREA)",
+            "        sys.exit(1)",
+            "    # Nominatim boundingbox is [south, north, west, east] as strings.",
+            "    south_latitude, north_latitude, west_longitude, east_longitude = (",
+            "        geocode_results[0][\"boundingbox\"])",
+            "    min_longitude = float(west_longitude)",
+            "    min_latitude = float(south_latitude)",
+            "    max_longitude = float(east_longitude)",
+            "    max_latitude = float(north_latitude)",
+            "    print(\"Area bounding box: \" + str(",
+            "        (min_longitude, min_latitude, max_longitude, max_latitude)))",
+        ]
+
+    def build_download_section_lines(self, source_name, section_rule):
+        """Build the DOWNLOAD section lines for a generated pipeline script.
+
+        Sentinel-1 and Sentinel-2 plans embed a self-contained Copernicus
+        Data Space flow: Nominatim geocoding, STAC search with the cloud
+        filter (Sentinel-2 only), lowest-cloud scene selection, a Keycloak
+        bearer token, and a chunked OData download whose progress markers
+        step from 10 to 60 by percent. Landsat plans embed the landsatxplore
+        path behind an import guard carrying the exact pip command. A product
+        archive already in OUTPUT_DIR whose acquisition date falls inside the
+        search window is reused so re-runs are idempotent. Other sources get
+        a printed manual-placement note.
+
+        :param source_name: The plan source text.
+        :type source_name: str
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the DOWNLOAD section.
+        :rtype: list
+        """
+        lowered_source = str(source_name).lower()
+        compact_source = lowered_source.replace("-", "").replace(" ", "")
+
+        section_lines = [
+            section_rule,
+            "# DOWNLOAD",
+            section_rule,
+            "# Download progress occupies the 10 to 60 percent range.",
+            "print(\"GEOGENIE_PROGRESS 10 Downloading scenes\")",
+        ]
+
+        if "sentinel" in lowered_source:
+            if "sentinel1" in compact_source:
+                collection_name = "SENTINEL-1"
+                product_prefix = "S1"
+            else:
+                collection_name = "SENTINEL-2"
+                product_prefix = "S2"
+            section_lines.extend([
+                "",
+                "# Idempotent re-runs: a product zip already in OUTPUT_DIR whose",
+                "# acquisition date falls inside the search window is reused.",
+                "product_zip_path = \"\"",
+                "for existing_file_name in sorted(os.listdir(OUTPUT_DIR)):",
+                "    if not existing_file_name.lower().endswith(\".zip\"):",
+                "        continue",
+                "    if not existing_file_name.upper().startswith(\""
+                + product_prefix + "\"):",
+                "        continue",
+                "    existing_stamp_match = re.search(",
+                "        r\"(\\d{8})T\\d{6}\", existing_file_name)",
+                "    if existing_stamp_match is None:",
+                "        continue",
+                "    existing_date = datetime.strptime(",
+                "        existing_stamp_match.group(1), \"%Y%m%d\")",
+                "    if start_date <= existing_date <= end_date:",
+                "        product_zip_path = os.path.join(OUTPUT_DIR, existing_file_name)",
+                "        print(\"Reusing existing product zip: \" + existing_file_name)",
+                "        break",
+                "",
+                "if product_zip_path == \"\":",
+            ])
+            section_lines.extend(self.build_geocode_lines())
+            section_lines.extend([
+                "",
+                "    search_body = {",
+                "        \"collections\": [\"" + collection_name + "\"],",
+                "        \"intersects\": {",
+                "            \"type\": \"Polygon\",",
+                "            \"coordinates\": [[",
+                "                [min_longitude, min_latitude],",
+                "                [max_longitude, min_latitude],",
+                "                [max_longitude, max_latitude],",
+                "                [min_longitude, max_latitude],",
+                "                [min_longitude, min_latitude],",
+                "            ]],",
+                "        },",
+                "        \"datetime\": start_date.strftime(\"%Y-%m-%d\") + \"T00:00:00Z/\"",
+                "        + end_date.strftime(\"%Y-%m-%d\") + \"T23:59:59Z\",",
+                "        \"limit\": 50,",
+                "    }",
+            ])
+            if collection_name == "SENTINEL-2":
+                section_lines.append(
+                    "    search_body[\"query\"] = {\"eo:cloud_cover\":"
+                    " {\"lte\": CLOUD_MAX}}")
+            section_lines.extend([
+                "    try:",
+                "        stac_response = requests.post(",
+                "            \"https://catalogue.dataspace.copernicus.eu/stac/search\",",
+                "            json=search_body, timeout=60)",
+                "        stac_response.raise_for_status()",
+                "    except requests.RequestException as search_error:",
+                "        print(\"Copernicus scene search failed: \" + str(search_error))",
+                "        sys.exit(1)",
+                "    stac_features = stac_response.json().get(\"features\", [])",
+                "    if not stac_features:",
+                "        print(\"No scenes found for AREA in the search window. Widen\"",
+                "              \" TIME_INTENT or raise CLOUD_MAX and rerun.\")",
+                "        sys.exit(1)",
+                "",
+                "    # The lowest cloud cover scene wins; Sentinel-1 is radar and",
+                "    # carries no cloud property, so its first scene is taken.",
+                "    best_feature = stac_features[0]",
+                "    best_cloud = best_feature.get(\"properties\", {}).get(\"eo:cloud_cover\")",
+                "    for stac_feature in stac_features[1:]:",
+                "        feature_cloud = stac_feature.get(",
+                "            \"properties\", {}).get(\"eo:cloud_cover\")",
+                "        if feature_cloud is None:",
+                "            continue",
+                "        if best_cloud is None or feature_cloud < best_cloud:",
+                "            best_feature = stac_feature",
+                "            best_cloud = feature_cloud",
+                "    product_id = best_feature.get(\"id\", \"\")",
+                "    print(\"Selected scene: \" + product_id",
+                "          + \" (cloud cover \" + str(best_cloud) + \")\")",
+                "",
+                "    token_body = {",
+                "        \"client_id\": \"cdse-public\",",
+                "        \"grant_type\": \"password\",",
+                "        \"username\": copernicus_user,",
+                "        \"password\": copernicus_password,",
+                "    }",
+                "    try:",
+                "        token_response = requests.post(",
+                "            \"https://identity.dataspace.copernicus.eu/auth/realms/CDSE\"",
+                "            \"/protocol/openid-connect/token\",",
+                "            data=token_body, timeout=30)",
+                "        if token_response.status_code == 401:",
+                "            print(\"Copernicus authentication failed. Check the\"",
+                "                  \" credentials this pipeline is using.\")",
+                "            sys.exit(1)",
+                "        token_response.raise_for_status()",
+                "    except requests.RequestException as token_error:",
+                "        print(\"Copernicus token request failed: \" + str(token_error))",
+                "        sys.exit(1)",
+                "    access_token = token_response.json().get(\"access_token\", \"\")",
+                "    if access_token == \"\":",
+                "        print(\"Copernicus identity service returned no access token.\")",
+                "        sys.exit(1)",
+                "",
+                "    download_url = (\"https://catalogue.dataspace.copernicus.eu/odata/v1\"",
+                "                    \"/Products(\" + product_id + \")/$value\")",
+                "    product_zip_path = os.path.join(OUTPUT_DIR, product_id + \".zip\")",
+                "    try:",
+                "        download_response = requests.get(",
+                "            download_url,",
+                "            headers={\"Authorization\": \"Bearer \" + access_token},",
+                "            stream=True, timeout=60)",
+                "        download_response.raise_for_status()",
+                "    except requests.RequestException as download_error:",
+                "        print(\"Scene download failed: \" + str(download_error))",
+                "        sys.exit(1)",
+                "    total_bytes = int(download_response.headers.get(\"Content-Length\", 0))",
+                "    downloaded_bytes = 0",
+                "    last_progress_marker = 10",
+                "    with open(product_zip_path, \"wb\") as product_file:",
+                "        for data_chunk in download_response.iter_content(1024 * 1024):",
+                "            if not data_chunk:",
+                "                continue",
+                "            product_file.write(data_chunk)",
+                "            downloaded_bytes = downloaded_bytes + len(data_chunk)",
+                "            if total_bytes > 0:",
+                "                progress_marker = min(",
+                "                    60, 10 + int(downloaded_bytes * 50 / total_bytes))",
+                "                if progress_marker > last_progress_marker:",
+                "                    last_progress_marker = progress_marker",
+                "                    print(\"GEOGENIE_PROGRESS \" + str(progress_marker)",
+                "                          + \" Downloading scenes\", flush=True)",
+                "    print(\"Downloaded product: \" + product_zip_path)",
+                "",
+                "print(\"GEOGENIE_PROGRESS 60 Download complete\")",
+                "",
+            ])
+            return section_lines
+
+        if "landsat" in lowered_source:
+            section_lines.extend([
+                "",
+                "# Idempotent re-runs: a Landsat product archive already in",
+                "# OUTPUT_DIR whose acquisition date falls inside the search",
+                "# window is reused.",
+                "product_archive_path = \"\"",
+                "for existing_file_name in sorted(os.listdir(OUTPUT_DIR)):",
+                "    lower_existing_name = existing_file_name.lower()",
+                "    if not lower_existing_name.endswith(",
+                "            (\".tar\", \".tar.gz\", \".tgz\", \".zip\")):",
+                "        continue",
+                "    if not existing_file_name.upper().startswith((\"LC08\", \"LC09\")):",
+                "        continue",
+                "    existing_stamp_match = re.search(r\"_(\\d{8})_\", existing_file_name)",
+                "    if existing_stamp_match is None:",
+                "        continue",
+                "    existing_date = datetime.strptime(",
+                "        existing_stamp_match.group(1), \"%Y%m%d\")",
+                "    if start_date <= existing_date <= end_date:",
+                "        product_archive_path = os.path.join(",
+                "            OUTPUT_DIR, existing_file_name)",
+                "        print(\"Reusing existing product archive: \"",
+                "              + existing_file_name)",
+                "        break",
+                "",
+                "if product_archive_path == \"\":",
+                "    try:",
+                "        from landsatxplore.api import API",
+                "        from landsatxplore.earthexplorer import EarthExplorer",
+                "    except ImportError:",
+                "        print(\"The landsatxplore library is required for Landsat\"",
+                "              \" downloads but is not installed. Install it with:\"",
+                "              \" python -m pip install landsatxplore\")",
+                "        sys.exit(1)",
+            ])
+            section_lines.extend(self.build_geocode_lines())
+            section_lines.extend([
+                "",
+                "    try:",
+                "        landsat_api = API(usgs_user, usgs_password)",
+                "    except Exception as login_error:",
+                "        print(\"USGS authentication failed: \" + str(login_error))",
+                "        sys.exit(1)",
+                "    try:",
+                "        search_results = landsat_api.search(",
+                "            dataset=\"landsat_ot_c2_l2\",",
+                "            bbox=(min_longitude, min_latitude,",
+                "                  max_longitude, max_latitude),",
+                "            start_date=start_date.strftime(\"%Y-%m-%d\"),",
+                "            end_date=end_date.strftime(\"%Y-%m-%d\"),",
+                "            max_cloud_cover=CLOUD_MAX)",
+                "    finally:",
+                "        landsat_api.logout()",
+                "    if not search_results:",
+                "        print(\"No Landsat scenes found for AREA in the search\"",
+                "              \" window. Widen TIME_INTENT or raise CLOUD_MAX and\"",
+                "              \" rerun.\")",
+                "        sys.exit(1)",
+                "    best_result = search_results[0]",
+                "    best_cloud = best_result.get(\"cloud_cover\")",
+                "    for search_result in search_results[1:]:",
+                "        result_cloud = search_result.get(\"cloud_cover\")",
+                "        if result_cloud is None:",
+                "            continue",
+                "        if best_cloud is None or result_cloud < best_cloud:",
+                "            best_result = search_result",
+                "            best_cloud = result_cloud",
+                "    print(\"Selected scene: \"",
+                "          + str(best_result.get(\"display_id\",",
+                "                                best_result.get(\"entity_id\")))",
+                "          + \" (cloud cover \" + str(best_cloud) + \")\")",
+                "    print(\"GEOGENIE_PROGRESS 30 Downloading scenes\")",
+                "    earth_explorer = EarthExplorer(usgs_user, usgs_password)",
+                "    try:",
+                "        product_archive_path = earth_explorer.download(",
+                "            best_result.get(\"entity_id\", \"\"), output_dir=OUTPUT_DIR)",
+                "    finally:",
+                "        earth_explorer.logout()",
+                "    print(\"Downloaded product: \" + str(product_archive_path))",
+                "",
+                "print(\"GEOGENIE_PROGRESS 60 Download complete\")",
+                "",
+            ])
+            return section_lines
+
+        section_lines.extend([
+            "# Automatic download is not embedded for source: "
+            + str(source_name) + ".",
+            "# Place the product archive (zip or tar) in OUTPUT_DIR manually and",
+            "# rerun; the later sections pick it up from there.",
+            "print(\"Automatic download is not embedded for this source;\"",
+            "      \" using whatever product archives are already in OUTPUT_DIR.\")",
+            "print(\"GEOGENIE_PROGRESS 60 Download complete\")",
+            "",
+        ])
+        return section_lines
+
+    def build_load_layers_section_lines(
+            self, wants_optical_index, wants_flood, section_rule):
+        """Build the LOAD LAYERS section lines for a generated pipeline.
+
+        Every product archive sitting in OUTPUT_DIR is extracted into a
+        sibling folder named after its stem, skipping folders that already
+        hold content (mirroring Analyzer.extract_product). Optical plans then
+        locate the Sentinel-2 JP2 bands (L1C IMG_DATA or L2A resolution
+        folders, finest resolution wins) or Landsat Collection 2 Level 2
+        SR_B*.TIF bands into a band_paths dict consumed by the CLIP and
+        ANALYSIS sections. Flood plans locate the newest Sentinel-1 GRD
+        measurement GeoTIFF, preferring VV polarisation.
+
+        :param wants_optical_index: Whether the plan asks for NDVI or NDWI.
+        :type wants_optical_index: bool
+        :param wants_flood: Whether the plan asks for flood analysis.
+        :type wants_flood: bool
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the LOAD LAYERS section.
+        :rtype: list
+        """
+        section_lines = [
+            section_rule,
+            "# LOAD LAYERS",
+            section_rule,
+            "print(\"GEOGENIE_PROGRESS 65 Loading layers\")",
+            "# Every product archive in OUTPUT_DIR that has not been extracted",
+            "# yet is unpacked into a sibling folder named after the archive stem.",
+            "archive_suffixes = (\".zip\", \".tar\", \".tar.gz\", \".tgz\")",
+            "for product_file_name in sorted(os.listdir(OUTPUT_DIR)):",
+            "    lower_product_name = product_file_name.lower()",
+            "    product_stem = \"\"",
+            "    for archive_suffix in archive_suffixes:",
+            "        if lower_product_name.endswith(archive_suffix):",
+            "            product_stem = product_file_name[",
+            "                :len(product_file_name) - len(archive_suffix)]",
+            "            break",
+            "    if product_stem == \"\":",
+            "        continue",
+            "    extract_directory = os.path.join(OUTPUT_DIR, product_stem)",
+            "    if (os.path.isdir(extract_directory)",
+            "            and len(os.listdir(extract_directory)) > 0):",
+            "        continue",
+            "    print(\"Extracting product: \" + product_file_name)",
+            "    archive_path = os.path.join(OUTPUT_DIR, product_file_name)",
+            "    if lower_product_name.endswith(\".zip\"):",
+            "        with zipfile.ZipFile(archive_path, \"r\") as archive_handle:",
+            "            archive_handle.extractall(extract_directory)",
+            "    else:",
+            "        with tarfile.open(archive_path, \"r:*\") as archive_handle:",
+            "            archive_handle.extractall(extract_directory)",
+        ]
+        if wants_optical_index:
+            section_lines.extend([
+                "",
+                "# Locate the analysis bands: Sentinel-2 JP2 files in IMG_DATA",
+                "# (L1C) or R10m/R20m/R60m (L2A, finest resolution wins) folders,",
+                "# and Landsat Collection 2 Level 2 SR_B*.TIF reflectance bands.",
+                "sentinel_band_pattern = re.compile(",
+                "    r\"_(B0[348])(?:_([0-9]+)m)?\\.jp2$\", re.IGNORECASE)",
+                "landsat_band_pattern = re.compile(",
+                "    r\"_(SR_B[345])\\.TIF$\", re.IGNORECASE)",
+                "sentinel_band_resolutions = {}",
+                "band_paths = {}",
+                "for walk_root, walk_directories, walk_file_names in os.walk(OUTPUT_DIR):",
+                "    normalized_root = walk_root.replace(\"\\\\\", \"/\").lower()",
+                "    for walk_file_name in walk_file_names:",
+                "        full_file_path = os.path.join(walk_root, walk_file_name)",
+                "        sentinel_match = sentinel_band_pattern.search(walk_file_name)",
+                "        if sentinel_match is not None and \"/img_data\" in normalized_root:",
+                "            band_name = sentinel_match.group(1).upper()",
+                "            if sentinel_match.group(2) is None:",
+                "                band_resolution = 10",
+                "            else:",
+                "                band_resolution = int(sentinel_match.group(2))",
+                "            known_resolution = sentinel_band_resolutions.get(band_name)",
+                "            if known_resolution is None or band_resolution < known_resolution:",
+                "                sentinel_band_resolutions[band_name] = band_resolution",
+                "                band_paths[band_name] = full_file_path",
+                "            continue",
+                "        landsat_match = landsat_band_pattern.search(walk_file_name)",
+                "        if landsat_match is not None:",
+                "            band_name = landsat_match.group(1).upper()",
+                "            if band_name not in band_paths:",
+                "                band_paths[band_name] = full_file_path",
+                "if band_paths:",
+                "    print(\"Located bands: \" + \", \".join(sorted(band_paths)))",
+                "else:",
+                "    print(\"No analysis bands were located under \" + OUTPUT_DIR + \".\")",
+            ])
+        if wants_flood:
+            section_lines.extend([
+                "",
+                "# Locate the newest Sentinel-1 GRD measurement GeoTIFF (the",
+                "# after scene), preferring the VV polarisation.",
+                "measurement_candidates = []",
+                "for walk_root, walk_directories, walk_file_names in os.walk(OUTPUT_DIR):",
+                "    normalized_root = walk_root.replace(\"\\\\\", \"/\").lower()",
+                "    if not normalized_root.endswith(\"/measurement\"):",
+                "        continue",
+                "    for walk_file_name in walk_file_names:",
+                "        if walk_file_name.lower().endswith((\".tif\", \".tiff\")):",
+                "            measurement_candidates.append(",
+                "                os.path.join(walk_root, walk_file_name))",
+                "measurement_path = \"\"",
+                "for candidate_path in sorted(measurement_candidates, reverse=True):",
+                "    if \"-vv-\" in os.path.basename(candidate_path).lower():",
+                "        measurement_path = candidate_path",
+                "        break",
+                "if measurement_path == \"\" and measurement_candidates:",
+                "    measurement_path = sorted(measurement_candidates, reverse=True)[0]",
+                "if measurement_path == \"\":",
+                "    print(\"No GRD measurement GeoTIFF was located under \"",
+                "          + OUTPUT_DIR + \".\")",
+                "else:",
+                "    print(\"Selected measurement: \"",
+                "          + os.path.basename(measurement_path))",
+            ])
+        section_lines.append("")
+        return section_lines
+
+    def build_fetch_osm_section_lines(self, normalized_osm_layers, section_rule):
+        """Build the FETCH OSM section lines for a generated pipeline.
+
+        When the plan requests OSM layers the section fetches each one
+        through a guarded osmnx import (buildings, roads, water, boundary,
+        matching the OsmPuller tags) and writes GeoPackages into OUTPUT_DIR
+        named <area_token>_<layer>.gpkg, reusing files that already exist.
+        A missing osmnx prints the pip command and skips cleanly; per-layer
+        failures are caught so one bad layer never kills the run.
+
+        :param normalized_osm_layers: Layer names from normalize_osm_layer_names.
+        :type normalized_osm_layers: list
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the FETCH OSM section.
+        :rtype: list
+        """
+        section_lines = [
+            section_rule,
+            "# FETCH OSM",
+            section_rule,
+            "print(\"GEOGENIE_PROGRESS 70 Fetching OSM layers\")",
+        ]
+        if not normalized_osm_layers:
+            section_lines.extend([
+                "# The plan requested no OSM layers.",
+                "print(\"No OSM layers requested.\")",
+                "",
+            ])
+            return section_lines
+        section_lines.extend([
+            "area_token = \"\".join(",
+            "    character if character.isalnum() else \"_\"",
+            "    for character in AREA).strip(\"_\").lower()",
+            "if area_token == \"\":",
+            "    area_token = \"area\"",
+            "try:",
+            "    import osmnx",
+            "    osmnx_available = True",
+            "except ImportError:",
+            "    osmnx_available = False",
+            "    print(\"osmnx is not installed; skipping OSM layers. Install it\"",
+            "          \" with: python -m pip install osmnx\")",
+            "if osmnx_available:",
+            "    requested_osm_layers = " + repr(list(normalized_osm_layers)),
+            "    for osm_layer_name in requested_osm_layers:",
+            "        osm_output_path = os.path.join(",
+            "            OUTPUT_DIR, area_token + \"_\" + osm_layer_name + \".gpkg\")",
+            "        if os.path.exists(osm_output_path):",
+            "            print(\"Reusing existing OSM layer: \" + osm_output_path)",
+            "            continue",
+            "        try:",
+            "            if osm_layer_name == \"buildings\":",
+            "                osm_features = osmnx.features_from_place(",
+            "                    AREA, {\"building\": True})",
+            "            elif osm_layer_name == \"roads\":",
+            "                road_graph = osmnx.graph_from_place(",
+            "                    AREA, network_type=\"drive\")",
+            "                road_nodes, osm_features = osmnx.graph_to_gdfs(road_graph)",
+            "            elif osm_layer_name == \"water\":",
+            "                osm_features = osmnx.features_from_place(",
+            "                    AREA, {\"natural\": [\"water\"], \"water\": True,",
+            "                           \"waterway\": True})",
+            "            elif osm_layer_name == \"boundary\":",
+            "                osm_features = osmnx.geocode_to_gdf(AREA)",
+            "            else:",
+            "                print(\"OSM layer not supported in generated\"",
+            "                      \" pipelines: \" + osm_layer_name)",
+            "                continue",
+            "            if osm_features is None or len(osm_features) == 0:",
+            "                print(\"OpenStreetMap returned no \" + osm_layer_name",
+            "                      + \" features for \" + AREA + \".\")",
+            "                continue",
+            "            osm_features.to_file(",
+            "                osm_output_path, layer=osm_layer_name, driver=\"GPKG\")",
+            "            print(\"Saved OSM \" + osm_layer_name + \": \" + osm_output_path)",
+            "        except Exception as osm_error:",
+            "            print(\"OSM fetch failed for \" + osm_layer_name + \": \"",
+            "                  + str(osm_error))",
+            "",
+        ])
+        return section_lines
+
+    def build_clip_section_lines(
+            self, normalized_osm_layers, wants_optical_index, section_rule):
+        """Build the CLIP section lines for a generated pipeline script.
+
+        When an OSM boundary layer was requested and the plan has optical
+        analysis bands, each located band is clipped to the boundary
+        GeoPackage through a gdal.Warp cutline (cropToCutline) into
+        OUTPUT_DIR and band_paths is repointed at the clipped GeoTIFFs so
+        the ANALYSIS section computes on the clipped extent. Without a
+        boundary or without optical bands the section prints a skip note.
+
+        :param normalized_osm_layers: Layer names from normalize_osm_layer_names.
+        :type normalized_osm_layers: list
+        :param wants_optical_index: Whether the plan asks for NDVI or NDWI.
+        :type wants_optical_index: bool
+        :param section_rule: The comment rule line used between sections.
+        :type section_rule: str
+
+        :returns: The script lines for the CLIP section.
+        :rtype: list
+        """
+        section_lines = [
+            section_rule,
+            "# CLIP",
+            section_rule,
+            "print(\"GEOGENIE_PROGRESS 75 Clipping rasters\")",
+        ]
+        if "boundary" not in normalized_osm_layers:
+            section_lines.extend([
+                "# No OSM boundary was requested, so the rasters stay unclipped.",
+                "print(\"No boundary layer requested; skipping clip.\")",
+                "",
+            ])
+            return section_lines
+        if not wants_optical_index:
+            section_lines.extend([
+                "# Clipping applies to the optical analysis bands; this plan has",
+                "# no NDVI or NDWI step, so nothing is clipped.",
+                "print(\"No optical analysis bands to clip.\")",
+                "",
+            ])
+            return section_lines
+        section_lines.extend([
+            "from osgeo import gdal",
+            "",
+            "boundary_geopackage_path = os.path.join(",
+            "    OUTPUT_DIR, area_token + \"_boundary.gpkg\")",
+            "if not os.path.exists(boundary_geopackage_path):",
+            "    print(\"Boundary GeoPackage not found: \" + boundary_geopackage_path",
+            "          + \"; the rasters stay unclipped.\")",
+            "elif not band_paths:",
+            "    print(\"No bands were located, so there is nothing to clip.\")",
+            "else:",
+            "    for band_name in sorted(band_paths):",
+            "        clipped_band_path = os.path.join(",
+            "            OUTPUT_DIR, \"clipped_\" + band_name.lower() + \".tif\")",
+            "        clipped_dataset = gdal.Warp(",
+            "            clipped_band_path, band_paths[band_name], format=\"GTiff\",",
+            "            cutlineDSName=boundary_geopackage_path, cropToCutline=True,",
+            "            dstNodata=0,",
+            "            creationOptions=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+            "        if clipped_dataset is None:",
+            "            print(\"Clip failed for band \" + band_name",
+            "                  + \"; the unclipped band is used instead.\")",
+            "            continue",
+            "        clipped_dataset = None",
+            "        band_paths[band_name] = clipped_band_path",
+            "        print(\"Clipped band \" + band_name + \" to the boundary.\")",
+            "",
+        ])
+        return section_lines
+
     def build_analysis_section_lines(self, analysis_list, section_rule):
         """Build the ANALYSIS section lines for a generated pipeline script.
 
-        When the plan's analysis list asks for ndvi or ndwi the section embeds
-        a real, self-contained gdal plus numpy implementation matching the
-        Analyzer module logic: it walks OUTPUT_DIR for Sentinel-2 JP2 bands
-        (both L1C IMG_DATA and L2A R10m structures) or Landsat Collection 2
-        Level 2 SR_B*.TIF bands, computes the normalised difference with a
-        division guard, and writes a Float32 GeoTIFF with -9999 nodata. Any
-        other requested analyses keep structured TODO comments.
+        NDVI and NDWI requests embed a real gdal plus numpy normalised
+        difference implementation reading the band_paths dict prepared by
+        the LOAD LAYERS section (and possibly repointed at clipped bands by
+        the CLIP section), guarding division and writing Float32 GeoTIFFs
+        with -9999 nodata. Flood requests embed the standalone SNAP-free
+        Sentinel-1 GRD flow mirrored from the SarFlood module: geocode the
+        measurement through its embedded GCPs with gdal.Warp, convert to
+        decibels, align the after scene onto the before grid, and write a
+        binary flood mask; the before scene comes from the BEFORE_IMAGE_PATH
+        parameter the user fills in. Any other requested analyses print a
+        clear note.
 
         :param analysis_list: The analysis names from the plan dictionary.
         :type analysis_list: list
@@ -202,6 +989,7 @@ class PipelineManager:
         lowered_names = [analysis_name.lower() for analysis_name in analysis_names]
         wants_ndvi = any("ndvi" in lowered_name for lowered_name in lowered_names)
         wants_ndwi = any("ndwi" in lowered_name for lowered_name in lowered_names)
+        wants_flood = any("flood" in lowered_name for lowered_name in lowered_names)
 
         section_lines = [
             section_rule,
@@ -210,104 +998,292 @@ class PipelineManager:
             "print(\"GEOGENIE_PROGRESS 85 Running analysis\")",
         ]
 
-        if not wants_ndvi and not wants_ndwi:
+        if not wants_ndvi and not wants_ndwi and not wants_flood:
             section_lines.extend([
-                "# TODO: run analysis steps: "
+                "# Requested analyses: "
                 + (", ".join(analysis_names) or "none requested") + ".",
+                "print(\"No embedded analysis step for this plan.\")",
                 "",
             ])
             return section_lines
 
         section_lines.extend([
-            "import os",
-            "",
             "import numpy",
             "from osgeo import gdal",
             "",
-            "requested_indices = []",
         ])
-        if wants_ndvi:
-            section_lines.append(
-                "requested_indices.append((\"ndvi\", [\"B08\", \"SR_B5\"],"
-                " [\"B04\", \"SR_B4\"]))")
-        if wants_ndwi:
-            section_lines.append(
-                "requested_indices.append((\"ndwi\", [\"B03\", \"SR_B3\"],"
-                " [\"B08\", \"SR_B5\"]))")
-        section_lines.extend([
-            "",
-            "# Locate Sentinel-2 JP2 bands (L1C IMG_DATA or L2A R10m folders) and",
-            "# Landsat Collection 2 Level 2 surface reflectance bands under",
-            "# OUTPUT_DIR. The first product found wins for each band.",
-            "band_paths = {}",
-            "for walk_root, walk_directories, walk_file_names in os.walk(OUTPUT_DIR):",
-            "    normalized_root = walk_root.replace(\"\\\\\", \"/\").lower()",
-            "    for walk_file_name in walk_file_names:",
-            "        lower_file_name = walk_file_name.lower()",
-            "        full_file_path = os.path.join(walk_root, walk_file_name)",
-            "        if lower_file_name.endswith(\".jp2\") and \"/img_data\" in normalized_root:",
-            "            for sentinel_band in (\"B03\", \"B04\", \"B08\"):",
-            "                band_token = \"_\" + sentinel_band.lower()",
-            "                if (band_token + \".\" in lower_file_name",
-            "                        or band_token + \"_10m.\" in lower_file_name):",
-            "                    band_paths.setdefault(sentinel_band, full_file_path)",
-            "        if lower_file_name.endswith(\".tif\"):",
-            "            for landsat_band in (\"SR_B3\", \"SR_B4\", \"SR_B5\"):",
-            "                if lower_file_name.endswith(\"_\" + landsat_band.lower() + \".tif\"):",
-            "                    band_paths.setdefault(landsat_band, full_file_path)",
-            "",
-            "for index_name, first_band_options, second_band_options in requested_indices:",
-            "    first_band_path = \"\"",
-            "    for band_option in first_band_options:",
-            "        if band_option in band_paths:",
-            "            first_band_path = band_paths[band_option]",
-            "            break",
-            "    second_band_path = \"\"",
-            "    for band_option in second_band_options:",
-            "        if band_option in band_paths:",
-            "            second_band_path = band_paths[band_option]",
-            "            break",
-            "    if first_band_path == \"\" or second_band_path == \"\":",
-            "        print(\"Skipping \" + index_name + \": required bands not found under \"",
-            "              + OUTPUT_DIR + \". Download and extract a product first.\")",
-            "        continue",
-            "    first_dataset = gdal.Open(first_band_path)",
-            "    second_dataset = gdal.Open(second_band_path)",
-            "    if first_dataset is None or second_dataset is None:",
-            "        print(\"Skipping \" + index_name + \": GDAL could not open the bands.\")",
-            "        continue",
-            "    first_array = first_dataset.GetRasterBand(1).ReadAsArray().astype(numpy.float32)",
-            "    second_array = second_dataset.GetRasterBand(1).ReadAsArray().astype(numpy.float32)",
-            "    if first_array.shape != second_array.shape:",
-            "        print(\"Skipping \" + index_name + \": the band sizes differ.\")",
-            "        continue",
-            "    with numpy.errstate(divide=\"ignore\", invalid=\"ignore\"):",
-            "        index_array = (first_array - second_array) / (first_array + second_array)",
-            "    index_array[numpy.logical_not(numpy.isfinite(index_array))] = -9999.0",
-            "    index_output_path = os.path.join(",
-            "        OUTPUT_DIR, index_name + \"_\" + end_date.strftime(\"%Y%m%d\") + \".tif\")",
-            "    geotiff_driver = gdal.GetDriverByName(\"GTiff\")",
-            "    index_dataset = geotiff_driver.Create(",
-            "        index_output_path, first_dataset.RasterXSize, first_dataset.RasterYSize,",
-            "        1, gdal.GDT_Float32, options=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
-            "    index_dataset.SetGeoTransform(first_dataset.GetGeoTransform())",
-            "    index_dataset.SetProjection(first_dataset.GetProjection())",
-            "    index_band = index_dataset.GetRasterBand(1)",
-            "    index_band.SetNoDataValue(-9999.0)",
-            "    index_band.WriteArray(index_array)",
-            "    index_band.FlushCache()",
-            "    index_dataset = None",
-            "    print(\"Wrote \" + index_name + \" raster: \" + index_output_path)",
-        ])
+
+        if wants_ndvi or wants_ndwi:
+            section_lines.append("requested_indices = []")
+            if wants_ndvi:
+                section_lines.append(
+                    "requested_indices.append((\"ndvi\", [\"B08\", \"SR_B5\"],"
+                    " [\"B04\", \"SR_B4\"]))")
+            if wants_ndwi:
+                section_lines.append(
+                    "requested_indices.append((\"ndwi\", [\"B03\", \"SR_B3\"],"
+                    " [\"B08\", \"SR_B5\"]))")
+            section_lines.extend([
+                "",
+                "for index_name, first_band_options, second_band_options in requested_indices:",
+                "    first_band_path = \"\"",
+                "    for band_option in first_band_options:",
+                "        if band_option in band_paths:",
+                "            first_band_path = band_paths[band_option]",
+                "            break",
+                "    second_band_path = \"\"",
+                "    for band_option in second_band_options:",
+                "        if band_option in band_paths:",
+                "            second_band_path = band_paths[band_option]",
+                "            break",
+                "    if first_band_path == \"\" or second_band_path == \"\":",
+                "        print(\"Skipping \" + index_name + \": required bands not found under \"",
+                "              + OUTPUT_DIR + \". Download and extract a product first.\")",
+                "        continue",
+                "    first_dataset = gdal.Open(first_band_path)",
+                "    second_dataset = gdal.Open(second_band_path)",
+                "    if first_dataset is None or second_dataset is None:",
+                "        print(\"Skipping \" + index_name + \": GDAL could not open the bands.\")",
+                "        continue",
+                "    first_array = first_dataset.GetRasterBand(1).ReadAsArray().astype(numpy.float32)",
+                "    second_array = second_dataset.GetRasterBand(1).ReadAsArray().astype(numpy.float32)",
+                "    if first_array.shape != second_array.shape:",
+                "        print(\"Skipping \" + index_name + \": the band sizes differ.\")",
+                "        continue",
+                "    with numpy.errstate(divide=\"ignore\", invalid=\"ignore\"):",
+                "        index_array = (first_array - second_array) / (first_array + second_array)",
+                "    index_array[numpy.logical_not(numpy.isfinite(index_array))] = -9999.0",
+                "    index_output_path = os.path.join(",
+                "        OUTPUT_DIR, index_name + \"_\" + end_date.strftime(\"%Y%m%d\") + \".tif\")",
+                "    geotiff_driver = gdal.GetDriverByName(\"GTiff\")",
+                "    index_dataset = geotiff_driver.Create(",
+                "        index_output_path, first_dataset.RasterXSize, first_dataset.RasterYSize,",
+                "        1, gdal.GDT_Float32, options=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+                "    index_dataset.SetGeoTransform(first_dataset.GetGeoTransform())",
+                "    index_dataset.SetProjection(first_dataset.GetProjection())",
+                "    index_band = index_dataset.GetRasterBand(1)",
+                "    index_band.SetNoDataValue(-9999.0)",
+                "    index_band.WriteArray(index_array)",
+                "    index_band.FlushCache()",
+                "    index_dataset = None",
+                "    print(\"Wrote \" + index_name + \" raster: \" + index_output_path)",
+            ])
+
+        if wants_flood:
+            section_lines.extend([
+                "",
+                "# Flood detection mirrors the GeoGenie SarFlood module without",
+                "# SNAP: the GRD measurement is geocoded through its embedded",
+                "# GCPs, converted to a relative dB scale, and differenced",
+                "# against the before scene. Calibration to sigma0 needs SNAP",
+                "# and is deliberately skipped; the dB difference of two scenes",
+                "# from the same orbit is still a usable flood signal.",
+                "if measurement_path == \"\":",
+                "    print(\"No Sentinel-1 GRD measurement GeoTIFF was found under\"",
+                "          \" OUTPUT_DIR. Download a GRD product first.\")",
+                "    sys.exit(1)",
+                "",
+                "def convert_to_db(source_raster_path, db_output_path):",
+                "    source_dataset = gdal.Open(source_raster_path)",
+                "    if source_dataset is None:",
+                "        print(\"GDAL could not open the raster: \" + source_raster_path)",
+                "        sys.exit(1)",
+                "    source_band = source_dataset.GetRasterBand(1)",
+                "    value_array = source_band.ReadAsArray().astype(numpy.float32)",
+                "    band_nodata = source_band.GetNoDataValue()",
+                "    valid_mask = value_array > 0",
+                "    if band_nodata is not None:",
+                "        valid_mask = numpy.logical_and(",
+                "            valid_mask, value_array != numpy.float32(band_nodata))",
+                "    with numpy.errstate(divide=\"ignore\", invalid=\"ignore\"):",
+                "        db_array = 10.0 * numpy.log10(value_array)",
+                "    db_array[numpy.logical_not(valid_mask)] = -9999.0",
+                "    db_array[numpy.logical_not(numpy.isfinite(db_array))] = -9999.0",
+                "    geotiff_driver = gdal.GetDriverByName(\"GTiff\")",
+                "    db_dataset = geotiff_driver.Create(",
+                "        db_output_path, source_dataset.RasterXSize,",
+                "        source_dataset.RasterYSize, 1, gdal.GDT_Float32,",
+                "        options=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+                "    db_dataset.SetGeoTransform(source_dataset.GetGeoTransform())",
+                "    db_dataset.SetProjection(source_dataset.GetProjection())",
+                "    db_band = db_dataset.GetRasterBand(1)",
+                "    db_band.SetNoDataValue(-9999.0)",
+                "    db_band.WriteArray(db_array)",
+                "    db_band.FlushCache()",
+                "    db_dataset = None",
+                "    source_dataset = None",
+                "    return db_output_path",
+                "",
+                "after_backscatter_path = os.path.join(",
+                "    OUTPUT_DIR, \"flood_after_backscatter.tif\")",
+                "if not os.path.exists(after_backscatter_path):",
+                "    print(\"Geocoding the after measurement to EPSG:4326...\")",
+                "    warped_dataset = gdal.Warp(",
+                "        after_backscatter_path, measurement_path, dstSRS=\"EPSG:4326\",",
+                "        format=\"GTiff\", outputType=gdal.GDT_Float32, dstNodata=0,",
+                "        creationOptions=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+                "    if warped_dataset is None:",
+                "        print(\"gdal.Warp failed to geocode: \" + measurement_path)",
+                "        sys.exit(1)",
+                "    warped_dataset = None",
+                "after_db_path = os.path.join(OUTPUT_DIR, \"flood_after_db.tif\")",
+                "if not os.path.exists(after_db_path):",
+                "    convert_to_db(after_backscatter_path, after_db_path)",
+                "",
+                "if BEFORE_IMAGE_PATH == \"\":",
+                "    print(\"BEFORE_IMAGE_PATH is not set. Flood detection compares\"",
+                "          \" the downloaded scene against a pre-event scene that you\"",
+                "          \" provide:\")",
+                "    print(\"  1. Download a Sentinel-1 GRD scene of the same area\"",
+                "          \" acquired BEFORE the flood event (same orbit if possible).\")",
+                "    print(\"  2. Keep it OUTSIDE the output folder, for example next\"",
+                "          \" to this script, so it is never mistaken for the after\"",
+                "          \" scene.\")",
+                "    print(\"  3. Set BEFORE_IMAGE_PATH in the PARAMETERS section to\"",
+                "          \" the GRD zip, a backscatter GeoTIFF, or a *_db.tif of\"",
+                "          \" that scene.\")",
+                "    print(\"  4. Rerun this pipeline; the download is reused, not\"",
+                "          \" repeated.\")",
+                "    sys.exit(1)",
+                "if not os.path.exists(BEFORE_IMAGE_PATH):",
+                "    print(\"BEFORE_IMAGE_PATH does not exist: \" + BEFORE_IMAGE_PATH)",
+                "    sys.exit(1)",
+                "",
+                "if BEFORE_IMAGE_PATH.lower().endswith(\".zip\"):",
+                "    before_stem = os.path.basename(BEFORE_IMAGE_PATH)",
+                "    before_stem = before_stem[:len(before_stem) - 4]",
+                "    before_extract_directory = os.path.join(",
+                "        os.path.dirname(BEFORE_IMAGE_PATH), before_stem)",
+                "    if not (os.path.isdir(before_extract_directory)",
+                "            and len(os.listdir(before_extract_directory)) > 0):",
+                "        print(\"Extracting before scene: \" + BEFORE_IMAGE_PATH)",
+                "        with zipfile.ZipFile(BEFORE_IMAGE_PATH, \"r\") as archive_handle:",
+                "            archive_handle.extractall(before_extract_directory)",
+                "    before_candidates = []",
+                "    for walk_root, walk_directories, walk_file_names in os.walk(",
+                "            before_extract_directory):",
+                "        normalized_root = walk_root.replace(\"\\\\\", \"/\").lower()",
+                "        if not normalized_root.endswith(\"/measurement\"):",
+                "            continue",
+                "        for walk_file_name in walk_file_names:",
+                "            if walk_file_name.lower().endswith((\".tif\", \".tiff\")):",
+                "                before_candidates.append(",
+                "                    os.path.join(walk_root, walk_file_name))",
+                "    before_measurement_path = \"\"",
+                "    for candidate_path in sorted(before_candidates, reverse=True):",
+                "        if \"-vv-\" in os.path.basename(candidate_path).lower():",
+                "            before_measurement_path = candidate_path",
+                "            break",
+                "    if before_measurement_path == \"\" and before_candidates:",
+                "        before_measurement_path = sorted(",
+                "            before_candidates, reverse=True)[0]",
+                "    if before_measurement_path == \"\":",
+                "        print(\"No measurement GeoTIFF found in the before scene zip.\")",
+                "        sys.exit(1)",
+                "    before_backscatter_path = os.path.join(",
+                "        OUTPUT_DIR, \"flood_before_backscatter.tif\")",
+                "    if not os.path.exists(before_backscatter_path):",
+                "        print(\"Geocoding the before measurement to EPSG:4326...\")",
+                "        warped_dataset = gdal.Warp(",
+                "            before_backscatter_path, before_measurement_path,",
+                "            dstSRS=\"EPSG:4326\", format=\"GTiff\",",
+                "            outputType=gdal.GDT_Float32, dstNodata=0,",
+                "            creationOptions=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+                "        if warped_dataset is None:",
+                "            print(\"gdal.Warp failed to geocode: \"",
+                "                  + before_measurement_path)",
+                "            sys.exit(1)",
+                "        warped_dataset = None",
+                "    before_working_path = before_backscatter_path",
+                "else:",
+                "    before_working_path = BEFORE_IMAGE_PATH",
+                "",
+                "if before_working_path.lower().endswith(\"_db.tif\"):",
+                "    before_db_path = before_working_path",
+                "else:",
+                "    before_db_path = os.path.join(OUTPUT_DIR, \"flood_before_db.tif\")",
+                "    if not os.path.exists(before_db_path):",
+                "        convert_to_db(before_working_path, before_db_path)",
+                "",
+                "# Two separately geocoded acquisitions rarely share an exact pixel",
+                "# grid, so the after raster is resampled onto the before raster's",
+                "# extent and resolution through an in-memory VRT warp.",
+                "before_dataset = gdal.Open(before_db_path)",
+                "after_dataset = gdal.Open(after_db_path)",
+                "if before_dataset is None or after_dataset is None:",
+                "    print(\"GDAL could not open the dB rasters.\")",
+                "    sys.exit(1)",
+                "before_geotransform = before_dataset.GetGeoTransform()",
+                "minimum_x = before_geotransform[0]",
+                "maximum_y = before_geotransform[3]",
+                "maximum_x = minimum_x + before_geotransform[1] * before_dataset.RasterXSize",
+                "minimum_y = maximum_y + before_geotransform[5] * before_dataset.RasterYSize",
+                "aligned_after_dataset = gdal.Warp(",
+                "    \"\", after_dataset, format=\"VRT\",",
+                "    dstSRS=before_dataset.GetProjection(),",
+                "    outputBounds=(minimum_x, minimum_y, maximum_x, maximum_y),",
+                "    width=before_dataset.RasterXSize,",
+                "    height=before_dataset.RasterYSize,",
+                "    dstNodata=-9999.0)",
+                "if aligned_after_dataset is None:",
+                "    print(\"gdal.Warp could not align the scenes. Check that the\"",
+                "          \" before and after scenes overlap.\")",
+                "    sys.exit(1)",
+                "before_array = before_dataset.GetRasterBand(1).ReadAsArray().astype(",
+                "    numpy.float32)",
+                "after_array = aligned_after_dataset.GetRasterBand(1).ReadAsArray().astype(",
+                "    numpy.float32)",
+                "aligned_after_dataset = None",
+                "after_dataset = None",
+                "",
+                "valid_mask = numpy.logical_and(",
+                "    numpy.logical_and(",
+                "        before_array != numpy.float32(-9999.0),",
+                "        after_array != numpy.float32(-9999.0)),",
+                "    numpy.logical_and(",
+                "        numpy.isfinite(before_array), numpy.isfinite(after_array)))",
+                "difference_array = after_array - before_array",
+                "mask_array = numpy.full(before_array.shape, 255, dtype=numpy.uint8)",
+                "mask_array[valid_mask] = 0",
+                "flooded_mask = numpy.logical_and(",
+                "    valid_mask, difference_array <= float(FLOOD_THRESHOLD_DB))",
+                "mask_array[flooded_mask] = 1",
+                "",
+                "flood_mask_path = os.path.join(",
+                "    OUTPUT_DIR, \"flood_mask_\" + end_date.strftime(\"%Y%m%d\") + \".tif\")",
+                "geotiff_driver = gdal.GetDriverByName(\"GTiff\")",
+                "mask_dataset = geotiff_driver.Create(",
+                "    flood_mask_path, before_dataset.RasterXSize,",
+                "    before_dataset.RasterYSize, 1, gdal.GDT_Byte,",
+                "    options=[\"COMPRESS=DEFLATE\", \"TILED=YES\"])",
+                "mask_dataset.SetGeoTransform(before_dataset.GetGeoTransform())",
+                "mask_dataset.SetProjection(before_dataset.GetProjection())",
+                "mask_band = mask_dataset.GetRasterBand(1)",
+                "mask_band.SetNoDataValue(255)",
+                "mask_band.WriteArray(mask_array)",
+                "mask_band.FlushCache()",
+                "mask_dataset = None",
+                "before_dataset = None",
+                "",
+                "flooded_pixel_count = int(numpy.count_nonzero(mask_array == 1))",
+                "valid_pixel_count = int(numpy.count_nonzero(valid_mask))",
+                "if valid_pixel_count > 0:",
+                "    flooded_percent = round(",
+                "        flooded_pixel_count * 100.0 / valid_pixel_count, 2)",
+                "    print(\"Flooded pixels: \" + str(flooded_pixel_count) + \" (\"",
+                "          + str(flooded_percent) + \" percent of valid pixels)\")",
+                "print(\"Wrote flood mask: \" + flood_mask_path)",
+            ])
 
         remaining_names = []
         for analysis_name, lowered_name in zip(analysis_names, lowered_names):
-            if "ndvi" not in lowered_name and "ndwi" not in lowered_name:
+            if ("ndvi" not in lowered_name and "ndwi" not in lowered_name
+                    and "flood" not in lowered_name):
                 remaining_names.append(analysis_name)
         if remaining_names:
             section_lines.extend([
                 "",
-                "# TODO: analysis steps not yet embedded in generated pipelines: "
+                "# Analyses not embedded in generated pipelines: "
                 + ", ".join(remaining_names) + ".",
             ])
 
@@ -324,8 +1300,8 @@ class PipelineManager:
         QgsReadWriteContext, points every map item at the result layer and
         its extent, and exports dated PDF and/or PNG files into OUTPUT_DIR
         with QgsLayoutExporter. A missing template prints instructions
-        instead of failing. Any other requested export formats keep
-        structured TODO comments.
+        instead of failing. Any other requested export formats keep a
+        clear not-embedded note.
 
         :param export_list: The export format names from the plan dictionary.
         :type export_list: list
@@ -359,8 +1335,6 @@ class PipelineManager:
             return section_lines
 
         section_lines.extend([
-            "import os",
-            "",
             "TEMPLATE_PATH = os.path.join(BASE_DIR, \"templates\", "
             + repr(pipeline_name + ".qpt") + ")",
             "if not os.path.exists(TEMPLATE_PATH):",
@@ -467,7 +1441,7 @@ class PipelineManager:
         if remaining_exports:
             section_lines.extend([
                 "",
-                "# TODO: export formats not yet embedded in generated pipelines: "
+                "# Export formats not embedded in generated pipelines: "
                 + ", ".join(remaining_exports) + ".",
             ])
 
@@ -478,13 +1452,16 @@ class PipelineManager:
         """Write the pipeline script and context JSON for an approved plan.
 
         Both files land in the configured pipeline save path, which is created
-        when missing. The script is a syntactically valid standalone PyQGIS
-        program: its PARAMETERS section is editable and dates are always
-        computed dynamically. Since Phase 5 the ANALYSIS section embeds a real
-        NDVI/NDWI implementation when the plan asks for those indices, and
-        since Phase 6 the LAYOUT + EXPORT section embeds real template based
-        PDF/PNG map export; the remaining workflow sections hold structured
-        TODO comments until later phases fill in the real implementations.
+        when missing. The script is a fully working standalone program: only
+        stdlib, requests, osgeo/gdal, and numpy are hard requirements, while
+        osmnx and landsatxplore sit behind import guards carrying their pip
+        commands, and nothing is imported from the GeoGenie plugin package.
+        Every section is real: health check (credentials, disk, internet,
+        paths), source-specific scene download with idempotent archive reuse,
+        product extraction and band location, OSM GeoPackage fetch, boundary
+        cutline clipping, NDVI/NDWI/flood analysis, and template based
+        PDF/PNG map export. The PARAMETERS section is editable and dates are
+        always computed dynamically.
 
         :param plan_dictionary: The approved plan. The optional key
             original_prompt carries the user prompt into the context JSON.
@@ -524,6 +1501,19 @@ class PipelineManager:
         prompt_for_header = original_prompt.replace("\n", " ").replace("\r", " ")
         section_rule = "# " + "-" * 69
 
+        lowered_source = source_name.lower()
+        credential_profile = self.credential_profile_for_source(source_name)
+        normalized_osm_layers = self.normalize_osm_layer_names(osm_layers_list)
+        lowered_analysis_names = [
+            str(analysis_item).lower() for analysis_item in analysis_list]
+        wants_optical_index = any(
+            "ndvi" in lowered_name or "ndwi" in lowered_name
+            for lowered_name in lowered_analysis_names)
+        wants_flood = any(
+            "flood" in lowered_name for lowered_name in lowered_analysis_names)
+        embeds_network_download = (
+            "sentinel" in lowered_source or "landsat" in lowered_source)
+
         script_lines = [
             "# -*- coding: utf-8 -*-",
             "# =====================================================================",
@@ -536,7 +1526,26 @@ class PipelineManager:
             "#  pipeline name in GeoGenie overwrites this file.",
             "# =====================================================================",
             "",
+            "import os",
+            "import re",
+            "import shutil",
+            "import socket",
+            "import sys",
+            "import tarfile",
+            "import zipfile",
             "from datetime import datetime, timedelta",
+        ]
+        if embeds_network_download:
+            script_lines.extend([
+                "",
+                "import requests",
+            ])
+        script_lines.extend([
+            "",
+            "# Line buffering keeps GEOGENIE_PROGRESS markers flowing live when",
+            "# the pipeline runs through a pipe (the GeoGenie run worker).",
+            "if hasattr(sys.stdout, \"reconfigure\"):",
+            "    sys.stdout.reconfigure(line_buffering=True)",
             "",
             section_rule,
             "# PARAMETERS (editable)",
@@ -550,6 +1559,23 @@ class PipelineManager:
             + "  # days to step back from today for the window end",
             "CLOUD_MAX = " + str(cloud_cover_max)
             + "  # maximum acceptable cloud cover percent",
+        ])
+        if wants_flood:
+            script_lines.extend([
+                "",
+                "# REQUIRED for flood analysis: the pre-event Sentinel-1 scene",
+                "# this pipeline compares against. Point it at a GRD product zip,",
+                "# a backscatter GeoTIFF, or an already converted *_db.tif. Keep",
+                "# the file OUTSIDE OUTPUT_DIR so it is never mistaken for the",
+                "# newly downloaded after scene. The pipeline stops with",
+                "# instructions while this is empty.",
+                "BEFORE_IMAGE_PATH = \"\"",
+                "FLOOD_THRESHOLD_DB = -3.0"
+                + "  # dB drop at or below which a pixel counts as flooded",
+            ])
+        script_lines.extend(
+            self.build_credential_parameter_lines(credential_profile))
+        script_lines.extend([
             "",
             section_rule,
             "# DYNAMIC DATES (never hardcoded)",
@@ -561,45 +1587,24 @@ class PipelineManager:
             "print(\"Search window: \" + start_date.strftime(\"%Y-%m-%d\")",
             "      + \" to \" + end_date.strftime(\"%Y-%m-%d\"))",
             "",
-            section_rule,
-            "# HEALTH CHECK",
-            section_rule,
-            "print(\"GEOGENIE_PROGRESS 5 Health check\")",
-            "# TODO Phase 4: confirm credentials, free disk space, internet",
-            "# connectivity, and that BASE_DIR and OUTPUT_DIR exist before any",
-            "# download begins.",
-            "",
-            section_rule,
-            "# DOWNLOAD",
-            section_rule,
-            "# Download progress occupies the 10 to 60 percent range.",
-            "print(\"GEOGENIE_PROGRESS 10 Downloading scenes\")",
-            "# TODO Phase 4: download " + source_name + " scenes covering AREA",
-            "# between start_date and end_date with cloud cover at or below",
-            "# CLOUD_MAX, saving into OUTPUT_DIR.",
-            "",
-            section_rule,
-            "# LOAD LAYERS",
-            section_rule,
-            "print(\"GEOGENIE_PROGRESS 65 Loading layers\")",
-            "# TODO Phase 4: load the downloaded scenes into the QGIS project as",
-            "# raster layers.",
-            "",
-            section_rule,
-            "# FETCH OSM",
-            section_rule,
-            "print(\"GEOGENIE_PROGRESS 70 Fetching OSM layers\")",
-            "# TODO Phase 4: pull OSM layers for AREA via osmnx: "
-            + (", ".join(str(item) for item in osm_layers_list) or "none requested") + ".",
-            "",
-            section_rule,
-            "# CLIP",
-            section_rule,
-            "print(\"GEOGENIE_PROGRESS 75 Clipping rasters\")",
-            "# TODO Phase 4: clip downloaded rasters to the AREA boundary with",
-            "# gdalwarp.",
-            "",
-        ]
+        ])
+
+        script_lines.extend(
+            self.build_health_check_section_lines(credential_profile, section_rule))
+
+        script_lines.extend(
+            self.build_download_section_lines(source_name, section_rule))
+
+        script_lines.extend(
+            self.build_load_layers_section_lines(
+                wants_optical_index, wants_flood, section_rule))
+
+        script_lines.extend(
+            self.build_fetch_osm_section_lines(normalized_osm_layers, section_rule))
+
+        script_lines.extend(
+            self.build_clip_section_lines(
+                normalized_osm_layers, wants_optical_index, section_rule))
 
         script_lines.extend(
             self.build_analysis_section_lines(analysis_list, section_rule))
@@ -943,13 +1948,16 @@ class PipelineManager:
             "# ---------------------------------------------------------------------",
             "health_failures = []",
             "",
-            "copernicus_username = os.environ.get(\"GEOGENIE_COPERNICUS_USERNAME\", \"\")",
+            "copernicus_username = os.environ.get(\"GEOGENIE_COPERNICUS_USER\", \"\")",
             "copernicus_password = os.environ.get(\"GEOGENIE_COPERNICUS_PASSWORD\", \"\")",
             "if copernicus_username == \"\" or copernicus_password == \"\":",
-            "    print(\"WARNING: Copernicus credentials are missing. Set the\"",
-            "          \" GEOGENIE_COPERNICUS_USERNAME and\"",
-            "          \" GEOGENIE_COPERNICUS_PASSWORD environment variables or\"",
-            "          \" download steps may fail.\")",
+            "    print(\"WARNING: Copernicus credentials are not set in the\"",
+            "          \" environment. Recommended for scheduled runs: set the\"",
+            "          \" GEOGENIE_COPERNICUS_USER and GEOGENIE_COPERNICUS_PASSWORD\"",
+            "          \" environment variables. Otherwise the pipeline script uses\"",
+            "          \" whatever you pasted into its EMBEDDED_ credential\"",
+            "          \" constants, and fails the health check if those are empty\"",
+            "          \" too.\")",
             "",
             "if not os.path.exists(PIPELINE_SCRIPT):",
             "    health_failures.append(\"Pipeline script not found: \" + PIPELINE_SCRIPT)",
