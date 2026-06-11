@@ -9,26 +9,34 @@
         license              : GNU GPL v2 or any later version
  ***************************************************************************/
 
- The single dock panel for GeoGenie. Holds the five workflow tabs (AI, Fetch,
- Analyze, Pipeline, Log) and a gear button that opens the settings dialog.
- Phase 2 built out the AI tab (prompt, plan generation, approval card) and the
- Log tab (timestamped append-only log with a manual clear). Phase 3 wires the
- Pipeline tab (saved pipeline list with Run/View/Delete, scheduler script
- generator) and connects plan approval to pipeline generation. Phase 4 wires
- the Fetch tab (scene search, download, auto-load). Phase 5 wires the Analyze
- tab: NDVI/NDWI on extracted products, SAR flood detection, result stats, the
- AI classification suggestion card, and classified layer styling. Phase 6
- wires the layout system: plan approval ensures a layout template exists (AI
- Auto Layout with preview, or Manual Setup in the Layout Designer) and the
- Pipeline tab gains an Edit Layout button per row.
+ The single dock panel for GeoGenie. Holds the five workflow tabs (Chat,
+ Fetch, Analyze, Pipeline, Log) and a gear button that opens the settings
+ dialog. Phase 3 wires the Pipeline tab (saved pipeline list with
+ Run/View/Delete, scheduler script generator) and connects plan approval to
+ pipeline generation. Phase 4 wires the Fetch tab (scene search, download,
+ auto-load). Phase 5 wires the Analyze tab: NDVI/NDWI on extracted products,
+ SAR flood detection, result stats, the AI classification suggestion card,
+ and classified layer styling. Phase 6 wires the layout system: plan approval
+ ensures a layout template exists (AI Auto Layout with preview, or Manual
+ Setup in the Layout Designer) and the Pipeline tab gains an Edit Layout
+ button per row. Phase 7 makes pipeline runs feel alive: a progress bar with
+ stage label driven by GEOGENIE_PROGRESS markers, live log streaming with a
+ follow toggle, a result summary card, and a one-run-at-a-time guard that
+ disables every Run button while a pipeline is executing. Phase 7.5 replaces
+ the old AI tab with a conversational Chat tab: one conversation still
+ produces one plan and one run, first-run onboarding happens inside the chat
+ with zero network calls, the approval card, live progress, and result
+ summary all render as chat bubbles, and every AI call requires the user's
+ own OpenRouter API key while only free models are used.
 """
 
+import json
 import os
 import tempfile
 from datetime import datetime, timedelta
 from functools import partial
 
-from qgis.PyQt.QtCore import pyqtSignal, QTime, QDate
+from qgis.PyQt.QtCore import pyqtSignal, QTime, QDate, QTimer
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QWidget,
@@ -37,7 +45,6 @@ from qgis.PyQt.QtWidgets import (
     QTabWidget,
     QLabel,
     QToolButton,
-    QTextEdit,
     QPushButton,
     QPlainTextEdit,
     QScrollArea,
@@ -59,9 +66,10 @@ from qgis.core import QgsProject, QgsRasterLayer
 
 from .settings_dialog import SettingsDialog
 from .approval_card import ApprovalCard
+from .chat_widget import ChatWidget
 from .pipeline_viewer import PipelineViewerDialog
 from .layout_chooser import LayoutChooser, LayoutPreviewDialog, ManualLayoutSetup
-from ..core.ai_core import PlanWorker, ClassificationSuggestionWorker
+from ..core.ai_core import ChatWorker, ClassificationSuggestionWorker
 from ..core.layout_generator import LayoutGenerator
 from ..core.pipeline_manager import PipelineManager, PipelineRunWorker
 from ..core.settings_manager import SettingsManager
@@ -71,7 +79,7 @@ from ..modules.sat_fetch import (
     SceneDownloadWorker,
     supported_source_names,
 )
-from ..modules.osm_pull import load_raster
+from ..modules.osm_pull import load_raster, load_vector
 from ..modules.analyzer import (
     Analyzer,
     AnalysisWorker,
@@ -87,15 +95,34 @@ class GeoGenieDockPanel(QDockWidget):
 
     A gear tool button in the top row opens the settings dialog. The panel emits
     closingPlugin so the host plugin can run cleanup when the dock is closed. The
-    AI tab drives plan generation through a background PlanWorker so the QGIS UI
-    never freezes during network calls. The Log tab is append-only with manual
-    clearing.
+    Chat tab drives the conversation through a background ChatWorker so the QGIS
+    UI never freezes during network calls. The Log tab is append-only with
+    manual clearing.
     """
 
     closingPlugin = pyqtSignal()
 
     fetch_default_end_offset_days = 2
     fetch_default_window_days = 7
+
+    chat_greeting_text = (
+        "Hi! Describe a GIS task in plain English and I will plan and run it "
+        "for you. Try: weekly NDVI map of Lahore")
+    add_key_bubble_text = (
+        "GeoGenie needs a free OpenRouter API key before it can plan tasks. "
+        "Get one at openrouter.ai, then click Add Key.")
+    why_key_note_text = (
+        "The key identifies your own free OpenRouter account so requests are "
+        "made on your behalf. GeoGenie only ever calls free models, so using "
+        "it costs nothing. The key is stored privately in your QGIS settings "
+        "and is only sent to OpenRouter when you send a message.")
+
+    run_busy_tooltip = "A pipeline is already running"
+    run_summary_max_listed_files = 8
+    run_error_line_count = 5
+    run_output_line_buffer_size = 200
+    loadable_raster_extensions = (".tif", ".tiff", ".jp2")
+    loadable_vector_extensions = (".gpkg", ".shp", ".geojson")
 
     analysis_type_ndvi = "NDVI"
     analysis_type_ndwi = "NDWI"
@@ -140,11 +167,28 @@ class GeoGenieDockPanel(QDockWidget):
         self.setWindowTitle("GeoGenie")
         self.setObjectName("GeoGenieDockPanel")
 
-        self.plan_worker = None
+        self.chat_worker = None
         self.approval_card = None
+        self.conversation_messages = []
+        self.last_user_chat_message = ""
+        self.onboarding_active = False
+        self.onboarding_step_buttons = []
+        self.onboarding_why_label = None
+        self.chat_run_bubble_row = None
+        self.chat_run_stage_label = None
+        self.chat_run_progress_bar = None
+        self.chat_run_elapsed_label = None
         self.pipeline_manager = PipelineManager()
         self.pipeline_run_worker = None
-        self.last_user_prompt = ""
+        self.pipeline_run_active = False
+        self.running_pipeline_name = None
+        self.run_origin_tab = "pipeline"
+        self.run_start_time = None
+        self.run_output_lines = []
+        self.pipeline_run_buttons = []
+        self.run_elapsed_timer = QTimer(self)
+        self.run_elapsed_timer.setInterval(1000)
+        self.run_elapsed_timer.timeout.connect(self.update_run_elapsed)
         self.last_generated_pipeline_name = None
         self.layout_generator = LayoutGenerator()
         self.manual_layout_setups = {}
@@ -186,7 +230,7 @@ class GeoGenieDockPanel(QDockWidget):
         container_layout.addLayout(top_row_layout)
 
         self.tab_widget = QTabWidget()
-        self.tab_widget.addTab(self.build_ai_tab(), "AI")
+        self.tab_widget.addTab(self.build_chat_tab(), "Chat")
         self.tab_widget.addTab(self.build_fetch_tab(), "Fetch")
         self.tab_widget.addTab(self.build_analyze_tab(), "Analyze")
         self.tab_widget.addTab(self.build_pipeline_tab(), "Pipeline")
@@ -196,60 +240,365 @@ class GeoGenieDockPanel(QDockWidget):
         self.setWidget(container_widget)
 
         self.refresh_pipeline_list()
+        self.initialize_chat_conversation()
 
-    def build_ai_tab(self):
-        """Build the AI tab: prompt box, Generate Plan button, results area.
+    def build_chat_tab(self):
+        """Build the Chat tab: the conversational chat surface.
 
-        :returns: A QWidget holding the AI workflow controls.
+        :returns: A QWidget holding the chat conversation and input row.
         :rtype: QWidget
         """
-        ai_tab_widget = QWidget()
-        ai_tab_layout = QVBoxLayout(ai_tab_widget)
+        chat_tab_widget = QWidget()
+        chat_tab_layout = QVBoxLayout(chat_tab_widget)
 
-        prompt_heading_label = QLabel("Describe your GIS task in plain English:")
-        ai_tab_layout.addWidget(prompt_heading_label)
+        self.chat_widget = ChatWidget()
+        self.chat_widget.message_sent.connect(self.on_chat_message_sent)
+        self.chat_widget.new_chat_requested.connect(self.on_new_chat_requested)
+        chat_tab_layout.addWidget(self.chat_widget)
 
-        self.prompt_text_edit = QTextEdit()
-        self.prompt_text_edit.setPlaceholderText(
-            "For example: map flood extent in Sindh over the last month and "
-            "export a PNG map.")
-        self.prompt_text_edit.setFixedHeight(90)
-        ai_tab_layout.addWidget(self.prompt_text_edit)
+        return chat_tab_widget
 
-        self.generate_plan_button = QPushButton("Generate Plan")
-        self.generate_plan_button.clicked.connect(self.start_plan_generation)
-        ai_tab_layout.addWidget(self.generate_plan_button)
+    def initialize_chat_conversation(self):
+        """Open the chat with onboarding on first run, or a greeting after."""
+        if self.settings_manager.get_onboarded():
+            self.chat_widget.add_assistant_message(self.chat_greeting_text)
+        else:
+            self.start_onboarding()
 
-        self.status_label = QLabel("")
-        self.status_label.setWordWrap(True)
-        ai_tab_layout.addWidget(self.status_label)
+    def start_onboarding(self):
+        """Begin the scripted first-run setup sequence inside the chat.
 
-        self.plan_scroll_area = QScrollArea()
-        self.plan_scroll_area.setWidgetResizable(True)
-        self.plan_scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
-        ai_tab_layout.addWidget(self.plan_scroll_area, 1)
+        The whole sequence is scripted with zero network calls. The input row
+        stays disabled until the sequence finishes; the API key step cannot
+        be skipped.
+        """
+        self.onboarding_active = True
+        self.chat_widget.set_input_enabled(False)
+        self.chat_widget.add_assistant_message(
+            "Welcome to GeoGenie! Let's get you set up. It only takes a "
+            "minute.")
+        self.show_onboarding_key_step()
 
-        self.pipeline_action_row = QWidget()
-        pipeline_action_layout = QHBoxLayout(self.pipeline_action_row)
-        pipeline_action_layout.setContentsMargins(0, 0, 0, 0)
+    def build_chat_action_card(self, message_text, button_definitions):
+        """Build a chat card with a message and a row of inline buttons.
 
-        self.run_now_button = QPushButton("Run Now")
-        self.run_now_button.clicked.connect(self.run_generated_pipeline)
-        pipeline_action_layout.addWidget(self.run_now_button)
+        The created buttons replace onboarding_step_buttons so the current
+        step's buttons can be disabled once the step completes.
 
-        self.view_code_button = QPushButton("View Code")
-        self.view_code_button.clicked.connect(self.view_generated_pipeline)
-        pipeline_action_layout.addWidget(self.view_code_button)
+        :param message_text: The card's message.
+        :type message_text: str
+        :param button_definitions: Pairs of button label and click callback.
+        :type button_definitions: list
 
-        self.open_folder_button = QPushButton("Open Folder")
-        self.open_folder_button.clicked.connect(self.open_pipeline_folder)
-        pipeline_action_layout.addWidget(self.open_folder_button)
+        :returns: The card frame, ready for add_widget_bubble.
+        :rtype: QFrame
+        """
+        card_frame = QFrame()
+        card_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        card_layout = QVBoxLayout(card_frame)
+        message_label = QLabel(message_text)
+        message_label.setWordWrap(True)
+        card_layout.addWidget(message_label)
 
-        pipeline_action_layout.addStretch(1)
-        self.pipeline_action_row.setVisible(False)
-        ai_tab_layout.addWidget(self.pipeline_action_row)
+        button_row_layout = QHBoxLayout()
+        self.onboarding_step_buttons = []
+        for button_label, button_callback in button_definitions:
+            action_button = QPushButton(button_label)
+            action_button.clicked.connect(button_callback)
+            button_row_layout.addWidget(action_button)
+            self.onboarding_step_buttons.append(action_button)
+        button_row_layout.addStretch(1)
+        card_layout.addLayout(button_row_layout)
 
-        return ai_tab_widget
+        return card_frame
+
+    def disable_onboarding_step_buttons(self):
+        """Disable the current onboarding step's buttons once it completes."""
+        for step_button in self.onboarding_step_buttons:
+            step_button.setEnabled(False)
+        self.onboarding_step_buttons = []
+
+    def show_onboarding_key_step(self):
+        """Show the mandatory OpenRouter API key step, or skip it when set."""
+        if self.settings_manager.get_openrouter_api_key().strip():
+            self.chat_widget.add_checkmark_message(
+                "OpenRouter API key already saved.")
+            self.show_onboarding_copernicus_step()
+            return
+
+        key_card = self.build_chat_action_card(
+            "GeoGenie needs a free OpenRouter API key to plan your tasks.",
+            [("Add Key", self.on_onboarding_add_key),
+             ("Why do I need this?", self.toggle_onboarding_why_note)])
+        self.onboarding_why_label = QLabel(self.why_key_note_text)
+        self.onboarding_why_label.setWordWrap(True)
+        self.onboarding_why_label.setVisible(False)
+        key_card.layout().addWidget(self.onboarding_why_label)
+        self.chat_widget.add_widget_bubble(key_card)
+
+    def toggle_onboarding_why_note(self):
+        """Expand or collapse the key step's explanatory note."""
+        if self.onboarding_why_label is not None:
+            self.onboarding_why_label.setVisible(
+                not self.onboarding_why_label.isVisible())
+
+    def on_onboarding_add_key(self):
+        """Open settings on the key field, then advance once a key is saved.
+
+        The key step cannot be skipped: when the dialog closes without a
+        stored key the sequence stays on this step and says so.
+        """
+        settings_dialog = SettingsDialog(self, focus_api_key=True)
+        settings_dialog.exec()
+        if self.settings_manager.get_openrouter_api_key().strip():
+            self.disable_onboarding_step_buttons()
+            self.onboarding_why_label = None
+            self.chat_widget.add_checkmark_message("OpenRouter API key saved.")
+            self.show_onboarding_copernicus_step()
+        else:
+            self.chat_widget.add_assistant_message(
+                "No key saved yet. GeoGenie needs the free key before it can "
+                "continue. Click Add Key when you are ready.")
+
+    def show_onboarding_copernicus_step(self):
+        """Show the optional Copernicus credentials step."""
+        copernicus_card = self.build_chat_action_card(
+            "Copernicus Data Space credentials let GeoGenie download Sentinel "
+            "imagery. Add them now or skip for now; you can always add them "
+            "later in Settings.",
+            [("Add Credentials", self.on_onboarding_add_copernicus),
+             ("Skip for now", self.on_onboarding_skip_copernicus)])
+        self.chat_widget.add_widget_bubble(copernicus_card)
+
+    def on_onboarding_add_copernicus(self):
+        """Open settings for the Copernicus step, then advance to USGS."""
+        settings_dialog = SettingsDialog(self)
+        settings_dialog.exec()
+        self.disable_onboarding_step_buttons()
+        if (self.settings_manager.get_copernicus_username().strip()
+                and self.settings_manager.get_copernicus_password().strip()):
+            self.chat_widget.add_checkmark_message("Copernicus credentials saved.")
+        else:
+            self.chat_widget.add_checkmark_message(
+                "Copernicus step done. Credentials are still incomplete; you "
+                "can finish them later in Settings.")
+        self.show_onboarding_usgs_step()
+
+    def on_onboarding_skip_copernicus(self):
+        """Skip the Copernicus step and advance to USGS."""
+        self.disable_onboarding_step_buttons()
+        self.chat_widget.add_checkmark_message(
+            "Skipped Copernicus credentials for now.")
+        self.show_onboarding_usgs_step()
+
+    def show_onboarding_usgs_step(self):
+        """Show the optional USGS credentials step."""
+        usgs_card = self.build_chat_action_card(
+            "USGS Earth Explorer credentials let GeoGenie download Landsat "
+            "scenes. Add them now or skip for now.",
+            [("Add Credentials", self.on_onboarding_add_usgs),
+             ("Skip for now", self.on_onboarding_skip_usgs)])
+        self.chat_widget.add_widget_bubble(usgs_card)
+
+    def on_onboarding_add_usgs(self):
+        """Open settings for the USGS step, then advance to the paths step."""
+        settings_dialog = SettingsDialog(self)
+        settings_dialog.exec()
+        self.disable_onboarding_step_buttons()
+        if (self.settings_manager.get_usgs_username().strip()
+                and self.settings_manager.get_usgs_password().strip()):
+            self.chat_widget.add_checkmark_message("USGS credentials saved.")
+        else:
+            self.chat_widget.add_checkmark_message(
+                "USGS step done. Credentials are still incomplete; you can "
+                "finish them later in Settings.")
+        self.show_onboarding_paths_step()
+
+    def on_onboarding_skip_usgs(self):
+        """Skip the USGS step and advance to the paths step."""
+        self.disable_onboarding_step_buttons()
+        self.chat_widget.add_checkmark_message("Skipped USGS credentials for now.")
+        self.show_onboarding_paths_step()
+
+    def show_onboarding_paths_step(self):
+        """Show the save locations step with the current paths."""
+        paths_card = self.build_chat_action_card(
+            "Pipelines will be saved to: "
+            + self.settings_manager.get_pipeline_save_path() + "\n"
+            "Outputs will be saved to: "
+            + self.settings_manager.get_output_save_path(),
+            [("Keep These", self.on_onboarding_keep_paths),
+             ("Change", self.on_onboarding_change_paths)])
+        self.chat_widget.add_widget_bubble(paths_card)
+
+    def on_onboarding_keep_paths(self):
+        """Accept the current save locations and finish onboarding."""
+        self.disable_onboarding_step_buttons()
+        self.chat_widget.add_checkmark_message("Save locations confirmed.")
+        self.finish_onboarding()
+
+    def on_onboarding_change_paths(self):
+        """Open settings to change the paths, then finish onboarding."""
+        settings_dialog = SettingsDialog(self)
+        settings_dialog.exec()
+        self.disable_onboarding_step_buttons()
+        self.chat_widget.add_checkmark_message(
+            "Save locations set. Pipelines: "
+            + self.settings_manager.get_pipeline_save_path()
+            + " | Outputs: " + self.settings_manager.get_output_save_path())
+        self.finish_onboarding()
+
+    def finish_onboarding(self):
+        """Mark onboarding done, re-enable input, and show the finish bubble."""
+        self.settings_manager.set_onboarded(True)
+        self.onboarding_active = False
+        self.chat_widget.set_input_enabled(True)
+        self.chat_widget.add_assistant_message(
+            "All set! Try: weekly NDVI map of Lahore")
+
+    def on_chat_message_sent(self, message_text):
+        """Record a sent chat message and run a chat turn for it.
+
+        The chat widget has already rendered the user bubble. The message is
+        appended to the conversation history, then the network turn starts;
+        nothing is sent without a stored API key.
+
+        :param message_text: The user's chat message.
+        :type message_text: str
+        """
+        self.last_user_chat_message = message_text
+        self.conversation_messages.append(
+            {"role": "user", "content": message_text})
+        self.append_log("Chat message sent: " + message_text)
+        self.start_chat_turn()
+
+    def start_chat_turn(self):
+        """Run one chat turn over the conversation on a background worker.
+
+        Without a stored API key an Add Key bubble is rendered and no network
+        call happens. The input row is disabled and the typing indicator
+        shown until the worker delivers a reply or an error.
+        """
+        if self.chat_worker is not None and self.chat_worker.isRunning():
+            self.append_log("A chat turn is already running; message queued in history.")
+            return
+        if not self.settings_manager.get_openrouter_api_key().strip():
+            self.show_add_key_bubble()
+            return
+
+        self.chat_widget.set_input_enabled(False)
+        self.chat_widget.show_typing_indicator()
+
+        self.chat_worker = ChatWorker(self.conversation_messages)
+        self.chat_worker.finished.connect(self.on_chat_reply)
+        self.chat_worker.error.connect(self.on_chat_error)
+        self.chat_worker.api_key_missing.connect(self.on_chat_api_key_missing)
+        self.chat_worker.log_line.connect(self.append_log)
+        self.chat_worker.start()
+
+    def finish_chat_turn_ui(self):
+        """Hide the typing indicator and re-enable the chat input."""
+        self.chat_widget.hide_typing_indicator()
+        if not self.onboarding_active:
+            self.chat_widget.set_input_enabled(True)
+
+    def on_chat_reply(self, reply_dictionary):
+        """Render a validated chat reply: a question bubble or a plan card.
+
+        :param reply_dictionary: The validated reply from the worker, of type
+            question or plan.
+        :type reply_dictionary: dict
+        """
+        self.finish_chat_turn_ui()
+        self.conversation_messages.append(
+            {"role": "assistant", "content": json.dumps(reply_dictionary)})
+
+        self.chat_widget.add_assistant_message(reply_dictionary["message"])
+
+        if reply_dictionary["type"] == "plan":
+            plan_dictionary = reply_dictionary["plan"]
+            self.append_log(
+                "Plan proposed in chat: "
+                + str(plan_dictionary.get("pipeline_name", "untitled_pipeline")))
+            self.approval_card = ApprovalCard(plan_dictionary)
+            self.approval_card.approved.connect(self.on_plan_approved)
+            self.chat_widget.add_widget_bubble(self.approval_card)
+
+    def on_chat_error(self, error_message):
+        """Render a chat failure as an error bubble with a Retry button.
+
+        :param error_message: The user-facing failure description; full
+            per-model details are already in the Log tab.
+        :type error_message: str
+        """
+        self.finish_chat_turn_ui()
+        self.append_log("Error: " + error_message)
+        self.chat_widget.add_error_message(
+            error_message, retry_callback=self.retry_last_chat_turn)
+
+    def retry_last_chat_turn(self):
+        """Resend the conversation after a failed chat turn."""
+        if not self.conversation_messages:
+            return
+        self.append_log("Retrying the last chat message.")
+        self.start_chat_turn()
+
+    def on_chat_api_key_missing(self):
+        """Render the Add Key bubble when the worker found no stored key."""
+        self.finish_chat_turn_ui()
+        self.show_add_key_bubble()
+
+    def show_add_key_bubble(self):
+        """Add a chat bubble asking for the API key with an Add Key button."""
+        self.append_log("Chat blocked: no OpenRouter API key is stored.")
+        add_key_card = self.build_chat_action_card(
+            self.add_key_bubble_text,
+            [("Add Key", self.on_chat_add_key)])
+        self.chat_widget.add_widget_bubble(add_key_card)
+
+    def on_chat_add_key(self):
+        """Open settings on the key field, then resume the pending chat turn."""
+        settings_dialog = SettingsDialog(self, focus_api_key=True)
+        settings_dialog.exec()
+        if not self.settings_manager.get_openrouter_api_key().strip():
+            self.chat_widget.add_assistant_message(
+                "Still no key saved. Click Add Key again when you have one.")
+            return
+        self.disable_onboarding_step_buttons()
+        self.chat_widget.add_checkmark_message("OpenRouter API key saved.")
+        if (self.conversation_messages
+                and self.conversation_messages[-1].get("role") == "user"):
+            self.start_chat_turn()
+
+    def on_new_chat_requested(self):
+        """Clear the conversation after confirmation. Never touches the Log tab."""
+        if self.pipeline_run_active and self.run_origin_tab == "chat":
+            self.chat_widget.add_assistant_message(
+                "A pipeline run started from this chat is still going. Wait "
+                "for it to finish before starting a new chat.")
+            return
+
+        confirmation = QMessageBox.question(
+            self,
+            "New chat",
+            "Start a new chat? The current conversation will be cleared. "
+            "The Log tab is not affected.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+
+        self.chat_widget.clear_messages()
+        self.conversation_messages = []
+        self.last_user_chat_message = ""
+        self.approval_card = None
+        self.chat_run_bubble_row = None
+        self.chat_run_stage_label = None
+        self.chat_run_progress_bar = None
+        self.chat_run_elapsed_label = None
+        self.onboarding_step_buttons = []
+        self.onboarding_why_label = None
+        self.initialize_chat_conversation()
 
     def build_fetch_tab(self):
         """Build the Fetch tab: scene search controls plus a results list.
@@ -976,7 +1325,7 @@ class GeoGenieDockPanel(QDockWidget):
         self.suggestion_worker = ClassificationSuggestionWorker(
             self.last_analysis_result["stats"],
             self.last_analysis_result["analysis_type"])
-        self.suggestion_worker.model_switched.connect(self.on_model_switched)
+        self.suggestion_worker.log_line.connect(self.append_log)
         self.suggestion_worker.finished.connect(self.on_suggestion_ready)
         self.suggestion_worker.error.connect(self.on_suggestion_error)
         self.suggestion_worker.start()
@@ -1219,6 +1568,24 @@ class GeoGenieDockPanel(QDockWidget):
         pipeline_list_scroll_area.setWidget(self.pipeline_list_container)
         pipeline_tab_layout.addWidget(pipeline_list_scroll_area, 1)
 
+        self.pipeline_run_status_widget = QWidget()
+        pipeline_run_status_layout = QHBoxLayout(self.pipeline_run_status_widget)
+        pipeline_run_status_layout.setContentsMargins(0, 0, 0, 0)
+        self.pipeline_run_stage_label = QLabel("")
+        pipeline_run_status_layout.addWidget(self.pipeline_run_stage_label, 1)
+        self.pipeline_run_progress_bar = QProgressBar()
+        self.pipeline_run_progress_bar.setMaximumWidth(160)
+        pipeline_run_status_layout.addWidget(self.pipeline_run_progress_bar)
+        self.pipeline_run_elapsed_label = QLabel("")
+        pipeline_run_status_layout.addWidget(self.pipeline_run_elapsed_label)
+        self.pipeline_run_status_widget.setVisible(False)
+        pipeline_tab_layout.addWidget(self.pipeline_run_status_widget)
+
+        self.pipeline_summary_container = QWidget()
+        self.pipeline_summary_layout = QVBoxLayout(self.pipeline_summary_container)
+        self.pipeline_summary_layout.setContentsMargins(0, 0, 0, 0)
+        pipeline_tab_layout.addWidget(self.pipeline_summary_container)
+
         scheduler_group_box = QGroupBox("Scheduler script generator")
         scheduler_form_layout = QFormLayout(scheduler_group_box)
 
@@ -1249,9 +1616,13 @@ class GeoGenieDockPanel(QDockWidget):
         return pipeline_tab_widget
 
     def build_log_tab(self):
-        """Build the Log tab: read-only append-only log plus a manual clear button.
+        """Build the Log tab: read-only append-only log, follow toggle, clear button.
 
-        :returns: A QWidget holding the log view and clear button.
+        The Follow checkbox (default on) keeps the view auto-scrolled to the
+        newest line as output streams in; unticking it lets the user scroll
+        back through history while a run keeps logging.
+
+        :returns: A QWidget holding the log view and its controls.
         :rtype: QWidget
         """
         log_tab_widget = QWidget()
@@ -1261,9 +1632,17 @@ class GeoGenieDockPanel(QDockWidget):
         self.log_text_edit.setReadOnly(True)
         log_tab_layout.addWidget(self.log_text_edit, 1)
 
+        log_controls_layout = QHBoxLayout()
+        self.log_follow_checkbox = QCheckBox("Follow")
+        self.log_follow_checkbox.setChecked(True)
+        self.log_follow_checkbox.setToolTip(
+            "Auto-scroll the log to the newest line")
+        log_controls_layout.addWidget(self.log_follow_checkbox)
+        log_controls_layout.addStretch(1)
         clear_log_button = QPushButton("Clear Log")
         clear_log_button.clicked.connect(self.clear_log)
-        log_tab_layout.addWidget(clear_log_button)
+        log_controls_layout.addWidget(clear_log_button)
+        log_tab_layout.addLayout(log_controls_layout)
 
         return log_tab_widget
 
@@ -1271,91 +1650,42 @@ class GeoGenieDockPanel(QDockWidget):
         """Append a timestamped line to the Log tab.
 
         The log is append-only. Lines are never removed except when the user
-        clicks Clear Log.
+        clicks Clear Log. When the Follow checkbox is ticked the view scrolls
+        to keep the newest line visible.
 
         :param message: The text to log.
         :type message: str
         """
         timestamp_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.log_text_edit.appendPlainText("[" + timestamp_text + "] " + message)
+        if self.log_follow_checkbox.isChecked():
+            log_scroll_bar = self.log_text_edit.verticalScrollBar()
+            log_scroll_bar.setValue(log_scroll_bar.maximum())
 
     def clear_log(self):
         """Clear the Log tab. This is the only path that removes log lines."""
         self.log_text_edit.clear()
 
-    def start_plan_generation(self):
-        """Kick off plan generation on a background worker for the current prompt.
-
-        The Generate Plan button is disabled and relabelled while the worker
-        runs so the user cannot launch a second request. Any prior approval card
-        is cleared. Nothing here blocks the UI thread.
-        """
-        user_prompt = self.prompt_text_edit.toPlainText().strip()
-        if not user_prompt:
-            self.show_error("Enter a task description before generating a plan.")
-            return
-
-        self.last_user_prompt = user_prompt
-        self.clear_plan_display()
-        self.set_status("Generating...", is_error=False)
-        self.generate_plan_button.setEnabled(False)
-        self.generate_plan_button.setText("Generating...")
-        self.append_log("Generate Plan requested: " + user_prompt)
-
-        self.plan_worker = PlanWorker(user_prompt)
-        self.plan_worker.finished.connect(self.on_plan_ready)
-        self.plan_worker.error.connect(self.on_plan_error)
-        self.plan_worker.model_switched.connect(self.on_model_switched)
-        self.plan_worker.start()
-
-    def on_model_switched(self, model_identifier):
-        """Report which model the worker is currently attempting.
-
-        :param model_identifier: The model identifier being tried.
-        :type model_identifier: str
-        """
-        self.set_status("Trying model: " + model_identifier, is_error=False)
-        self.append_log("Trying model: " + model_identifier)
-
-    def on_plan_ready(self, plan_dictionary):
-        """Display the approval card for a successfully generated plan.
-
-        :param plan_dictionary: The validated plan produced by the worker.
-        :type plan_dictionary: dict
-        """
-        self.restore_generate_button()
-        self.set_status("Plan ready. Review and approve below.", is_error=False)
-        self.append_log(
-            "Plan generated: " + str(plan_dictionary.get("pipeline_name", "untitled_pipeline")))
-
-        self.approval_card = ApprovalCard(plan_dictionary)
-        self.approval_card.approved.connect(self.on_plan_approved)
-        self.plan_scroll_area.setWidget(self.approval_card)
-
-    def on_plan_error(self, error_message):
-        """Surface a plan generation failure in the status label and Log tab.
-
-        :param error_message: The failure description from the worker.
-        :type error_message: str
-        """
-        self.restore_generate_button()
-        self.show_error(error_message)
-
     def on_plan_approved(self, plan_dictionary):
-        """Generate the pipeline files for an approved plan.
+        """Generate the pipeline for an approved plan and run it from the chat.
 
-        The original user prompt is carried into the plan so it lands in the
-        context JSON. Before generation the layout template for the pipeline
-        is checked: an existing templates/<name>.qpt is reused silently,
-        otherwise the LayoutChooser dialog offers AI Auto Layout or Manual
-        Setup. Cancelling the chooser still generates the pipeline; the
-        layout is simply asked for again later. On success the Run Now /
-        View Code / Open Folder action row appears under the approval card
-        and the Pipeline tab list is refreshed.
+        The most recent user chat message is carried into the plan so it
+        lands in the context JSON. Before generation the layout template for
+        the pipeline is checked: an existing templates/<name>.qpt is reused
+        silently, otherwise the LayoutChooser dialog offers AI Auto Layout or
+        Manual Setup. Cancelling the chooser still generates the pipeline;
+        the layout is simply asked for again later. On success the run starts
+        immediately with a live progress bubble in the chat.
 
         :param plan_dictionary: The approved plan dictionary.
         :type plan_dictionary: dict
         """
+        if self.pipeline_run_active:
+            self.chat_widget.add_assistant_message(
+                "A pipeline is already running. Wait for it to finish, then "
+                "approve again.")
+            return
+
         pipeline_name = plan_dictionary.get("pipeline_name", "untitled_pipeline")
         self.append_log("Plan approved: " + str(pipeline_name))
 
@@ -1368,23 +1698,31 @@ class GeoGenieDockPanel(QDockWidget):
         else:
             self.ensure_layout_template(sanitized_pipeline_name, plan_dictionary)
 
-        plan_dictionary["original_prompt"] = self.last_user_prompt
+        plan_dictionary["original_prompt"] = self.last_user_chat_message
         try:
             pipeline_script_path, context_file_path = (
                 self.pipeline_manager.generate_pipeline(plan_dictionary))
         except Exception as generation_error:
-            self.show_error("Pipeline generation failed: " + str(generation_error))
+            self.append_log(
+                "Error: Pipeline generation failed: " + str(generation_error))
+            self.chat_widget.add_error_message(
+                "Pipeline generation failed: " + str(generation_error))
             return
+
+        approved_card = self.sender()
+        if isinstance(approved_card, ApprovalCard):
+            approved_card.setEnabled(False)
 
         self.last_generated_pipeline_name = os.path.splitext(
             os.path.basename(pipeline_script_path))[0]
         self.append_log("Pipeline script written: " + pipeline_script_path)
         self.append_log("Pipeline context written: " + context_file_path)
-        self.set_status(
-            "Pipeline generated: " + self.last_generated_pipeline_name,
-            is_error=False)
-        self.pipeline_action_row.setVisible(True)
         self.refresh_pipeline_list()
+
+        self.chat_widget.add_assistant_message(
+            "Pipeline " + self.last_generated_pipeline_name
+            + " is ready. Starting the run now.")
+        self.start_pipeline_run(self.last_generated_pipeline_name, "chat")
 
     def ensure_layout_template(self, pipeline_name, plan_dictionary):
         """Show the LayoutChooser for a pipeline with no template yet.
@@ -1493,32 +1831,9 @@ class GeoGenieDockPanel(QDockWidget):
         self.append_log("Edit Layout requested for pipeline: " + pipeline_name)
         self.open_manual_layout_setup(pipeline_name)
 
-    def run_generated_pipeline(self):
-        """Run the pipeline generated from the most recently approved plan."""
-        if self.last_generated_pipeline_name is None:
-            self.show_error("No generated pipeline to run yet.")
-            return
-        self.start_pipeline_run(self.last_generated_pipeline_name)
-
-    def view_generated_pipeline(self):
-        """Open the code viewer for the most recently generated pipeline."""
-        if self.last_generated_pipeline_name is None:
-            self.show_error("No generated pipeline to view yet.")
-            return
-        self.view_pipeline(self.last_generated_pipeline_name)
-
-    def open_pipeline_folder(self):
-        """Open the pipeline save path in the system file explorer."""
-        pipeline_save_path = self.pipeline_manager.settings_manager.get_pipeline_save_path()
-        try:
-            os.startfile(pipeline_save_path)
-            self.append_log("Opened pipeline folder: " + pipeline_save_path)
-        except OSError as open_error:
-            self.show_error(
-                "Could not open folder " + pipeline_save_path + ": " + str(open_error))
-
     def refresh_pipeline_list(self):
         """Rebuild the saved pipeline rows and the scheduler pipeline dropdown."""
+        self.pipeline_run_buttons = []
         while self.pipeline_list_layout.count() > 1:
             layout_item = self.pipeline_list_layout.takeAt(0)
             if layout_item.widget() is not None:
@@ -1534,7 +1849,7 @@ class GeoGenieDockPanel(QDockWidget):
         self.scheduler_pipeline_combo.clear()
 
         if not pipeline_entries:
-            empty_label = QLabel("No saved pipelines yet. Approve a plan in the AI tab.")
+            empty_label = QLabel("No saved pipelines yet. Approve a plan in the Chat tab.")
             empty_label.setWordWrap(True)
             self.pipeline_list_layout.insertWidget(0, empty_label)
             return
@@ -1564,7 +1879,12 @@ class GeoGenieDockPanel(QDockWidget):
             row_layout.addWidget(info_label, 1)
 
             run_button = QPushButton("Run")
-            run_button.clicked.connect(partial(self.start_pipeline_run, pipeline_name))
+            run_button.clicked.connect(
+                partial(self.start_pipeline_run, pipeline_name, "pipeline"))
+            if self.pipeline_run_active:
+                run_button.setEnabled(False)
+                run_button.setToolTip(self.run_busy_tooltip)
+            self.pipeline_run_buttons.append(run_button)
             row_layout.addWidget(run_button)
 
             view_button = QPushButton("View")
@@ -1588,54 +1908,411 @@ class GeoGenieDockPanel(QDockWidget):
         if previous_index >= 0:
             self.scheduler_pipeline_combo.setCurrentIndex(previous_index)
 
-    def start_pipeline_run(self, pipeline_name):
+    def start_pipeline_run(self, pipeline_name, origin_tab="pipeline"):
         """Run a saved pipeline on a background worker, streaming to the Log tab.
 
-        Only one pipeline run is allowed at a time; a second request while a
-        run is active is rejected with an error.
+        Only one pipeline run is allowed at a time across both tabs; while a
+        run is active every Run button is disabled with an explanatory
+        tooltip. Chat-originated runs show a live progress bubble in the
+        conversation and the dock stays on the Chat tab; Pipeline tab runs
+        show the slim status row, switch the dock to the Log tab, and get a
+        summary card under the list. Both progress displays start
+        indeterminate and switch to percent mode once the pipeline prints its
+        first GEOGENIE_PROGRESS marker.
 
         :param pipeline_name: The pipeline name (file stem) to run.
         :type pipeline_name: str
+        :param origin_tab: "chat" when started from an approved chat plan,
+            "pipeline" when started from a Pipeline tab row.
+        :type origin_tab: str
         """
-        if self.pipeline_run_worker is not None and self.pipeline_run_worker.isRunning():
+        if self.pipeline_run_active or (
+                self.pipeline_run_worker is not None
+                and self.pipeline_run_worker.isRunning()):
             self.show_error(
                 "A pipeline is already running. Wait for it to finish.")
             return
 
+        self.pipeline_run_active = True
+        self.running_pipeline_name = pipeline_name
+        self.run_origin_tab = origin_tab
+        self.run_start_time = datetime.now()
+        self.run_output_lines = []
+        self.set_run_buttons_enabled(False)
+        self.clear_summary_container(self.pipeline_summary_layout)
+        self.show_run_progress_ui(pipeline_name)
+        self.run_elapsed_timer.start()
+
         self.append_log("Running pipeline: " + pipeline_name)
-        self.tab_widget.setCurrentIndex(self.tab_widget.count() - 1)
+        if origin_tab == "pipeline":
+            self.switch_to_log_tab()
 
         self.pipeline_run_worker = PipelineRunWorker(
             pipeline_name, pipeline_manager=self.pipeline_manager)
-        self.pipeline_run_worker.output_line.connect(self.append_log)
+        self.pipeline_run_worker.output_line.connect(self.on_run_output_line)
+        self.pipeline_run_worker.progress.connect(self.on_run_progress)
         self.pipeline_run_worker.run_completed.connect(
             partial(self.on_pipeline_run_completed, pipeline_name))
         self.pipeline_run_worker.run_failed.connect(self.on_pipeline_run_failed)
         self.pipeline_run_worker.start()
 
+    def set_run_buttons_enabled(self, run_buttons_enabled):
+        """Enable or disable every pipeline Run button across both tabs.
+
+        :param run_buttons_enabled: True to enable, False to disable with the
+            "A pipeline is already running" tooltip.
+        :type run_buttons_enabled: bool
+        """
+        if run_buttons_enabled:
+            run_tooltip = ""
+        else:
+            run_tooltip = self.run_busy_tooltip
+        for run_button in self.pipeline_run_buttons:
+            run_button.setEnabled(run_buttons_enabled)
+            run_button.setToolTip(run_tooltip)
+
+    def show_run_progress_ui(self, pipeline_name):
+        """Reset and reveal the run progress display for the originating tab.
+
+        A chat-originated run gets a live progress bubble appended to the
+        conversation; a Pipeline tab run reveals the slim status row. Both
+        start indeterminate; on_run_progress switches them to percent mode
+        when the first marker arrives.
+
+        :param pipeline_name: The pipeline name shown in the starting stage.
+        :type pipeline_name: str
+        """
+        starting_text = "Starting " + pipeline_name + "..."
+        self.pipeline_run_stage_label.setText(starting_text)
+        self.pipeline_run_elapsed_label.setText("0s")
+        self.pipeline_run_progress_bar.setRange(0, 0)
+        self.pipeline_run_status_widget.setVisible(
+            self.run_origin_tab == "pipeline")
+
+        if self.run_origin_tab == "chat":
+            progress_card = QFrame()
+            progress_card.setFrameShape(QFrame.Shape.StyledPanel)
+            progress_card_layout = QVBoxLayout(progress_card)
+            stage_row_layout = QHBoxLayout()
+            self.chat_run_stage_label = QLabel(starting_text)
+            self.chat_run_stage_label.setWordWrap(True)
+            stage_row_layout.addWidget(self.chat_run_stage_label, 1)
+            self.chat_run_elapsed_label = QLabel("0s")
+            stage_row_layout.addWidget(self.chat_run_elapsed_label)
+            progress_card_layout.addLayout(stage_row_layout)
+            self.chat_run_progress_bar = QProgressBar()
+            self.chat_run_progress_bar.setRange(0, 0)
+            progress_card_layout.addWidget(self.chat_run_progress_bar)
+            self.chat_run_bubble_row = self.chat_widget.add_widget_bubble(
+                progress_card)
+
+    def on_run_output_line(self, output_text):
+        """Log a streamed pipeline output line and keep a tail for summaries.
+
+        :param output_text: One line of pipeline output from the worker.
+        :type output_text: str
+        """
+        self.run_output_lines.append(output_text)
+        if len(self.run_output_lines) > self.run_output_line_buffer_size:
+            del self.run_output_lines[0]
+        self.append_log(output_text)
+
+    def on_run_progress(self, percent_value, stage_text):
+        """Update the progress bars and stage labels from a parsed marker.
+
+        :param percent_value: The percent complete reported by the pipeline.
+        :type percent_value: int
+        :param stage_text: The human readable stage description.
+        :type stage_text: str
+        """
+        bounded_percent = max(0, min(100, percent_value))
+        self.pipeline_run_progress_bar.setRange(0, 100)
+        self.pipeline_run_progress_bar.setValue(bounded_percent)
+        self.pipeline_run_stage_label.setText(stage_text)
+        if self.chat_run_progress_bar is not None:
+            self.chat_run_progress_bar.setRange(0, 100)
+            self.chat_run_progress_bar.setValue(bounded_percent)
+        if self.chat_run_stage_label is not None:
+            self.chat_run_stage_label.setText(stage_text)
+
+    def update_run_elapsed(self):
+        """Refresh the elapsed time labels while a pipeline run is active."""
+        if self.run_start_time is None:
+            return
+        elapsed_text = self.current_run_elapsed_text()
+        self.pipeline_run_elapsed_label.setText(elapsed_text)
+        if self.chat_run_elapsed_label is not None:
+            self.chat_run_elapsed_label.setText(elapsed_text)
+
+    def current_run_elapsed_text(self):
+        """Return the elapsed time of the current run as display text.
+
+        :returns: The elapsed time formatted as "3m 12s" or "45s".
+        :rtype: str
+        """
+        if self.run_start_time is None:
+            return "0s"
+        return self.format_elapsed_time(
+            (datetime.now() - self.run_start_time).total_seconds())
+
+    def format_elapsed_time(self, elapsed_seconds):
+        """Format a duration in seconds as short minutes and seconds text.
+
+        :param elapsed_seconds: The duration in seconds.
+        :type elapsed_seconds: float
+
+        :returns: The duration formatted as "3m 12s" or "45s".
+        :rtype: str
+        """
+        total_seconds = int(elapsed_seconds)
+        elapsed_minutes = total_seconds // 60
+        remainder_seconds = total_seconds % 60
+        if elapsed_minutes > 0:
+            return str(elapsed_minutes) + "m " + str(remainder_seconds) + "s"
+        return str(remainder_seconds) + "s"
+
+    def finish_run_ui(self):
+        """Stop the elapsed timer, remove progress displays, re-enable Run buttons.
+
+        A chat run's progress bubble is removed from the conversation; the
+        result summary card bubble takes its place.
+        """
+        self.run_elapsed_timer.stop()
+        self.pipeline_run_active = False
+        self.pipeline_run_status_widget.setVisible(False)
+        if self.chat_run_bubble_row is not None:
+            self.chat_run_bubble_row.deleteLater()
+        self.chat_run_bubble_row = None
+        self.chat_run_stage_label = None
+        self.chat_run_progress_bar = None
+        self.chat_run_elapsed_label = None
+        self.set_run_buttons_enabled(True)
+
+    def clear_summary_container(self, summary_layout):
+        """Remove every widget from a result summary container layout.
+
+        :param summary_layout: The summary layout to empty.
+        :type summary_layout: QVBoxLayout
+        """
+        while summary_layout.count() > 0:
+            layout_item = summary_layout.takeAt(0)
+            if layout_item.widget() is not None:
+                layout_item.widget().deleteLater()
+
+    def scan_new_output_files(self):
+        """Find output files created or modified during the current run.
+
+        The configured output save path is walked recursively and every file
+        whose modification time is at or after the run start is collected.
+
+        :returns: The new output file paths sorted newest first.
+        :rtype: list
+        """
+        output_directory = self.settings_manager.get_output_save_path()
+        new_output_entries = []
+        if self.run_start_time is None or not os.path.isdir(output_directory):
+            return []
+        start_timestamp = self.run_start_time.timestamp()
+        for walk_root, walk_directories, walk_file_names in os.walk(output_directory):
+            for walk_file_name in walk_file_names:
+                walk_file_path = os.path.join(walk_root, walk_file_name)
+                try:
+                    file_modified_time = os.path.getmtime(walk_file_path)
+                except OSError:
+                    continue
+                if file_modified_time >= start_timestamp:
+                    new_output_entries.append((file_modified_time, walk_file_path))
+        new_output_entries.sort(reverse=True)
+        return [output_entry[1] for output_entry in new_output_entries]
+
+    def show_run_summary_card(self, pipeline_name, run_succeeded, elapsed_text,
+                              new_output_paths, error_lines):
+        """Build the result summary card and place it in the originating tab.
+
+        This is the single summary implementation shared by chat runs and
+        Pipeline tab runs: chat runs get the card as a conversation bubble,
+        Pipeline tab runs get it under the list. Success shows a green
+        bordered card with the elapsed time, the files created during the
+        run, and Open Output plus Load in QGIS buttons. Failure shows a red
+        bordered card with the last output lines and a View Full Log button.
+
+        :param pipeline_name: The pipeline that was run.
+        :type pipeline_name: str
+        :param run_succeeded: Whether the run exited with code zero.
+        :type run_succeeded: bool
+        :param elapsed_text: The formatted total run duration.
+        :type elapsed_text: str
+        :param new_output_paths: Output files created during the run, newest
+            first.
+        :type new_output_paths: list
+        :param error_lines: The last output lines shown on failure.
+        :type error_lines: list
+        """
+        summary_card = QFrame()
+        summary_card.setObjectName("geogenieRunSummaryCard")
+        if run_succeeded:
+            border_color = "#2e7d32"
+        else:
+            border_color = "#c62828"
+        summary_card.setStyleSheet(
+            "#geogenieRunSummaryCard { border: 2px solid " + border_color
+            + "; border-radius: 4px; }")
+        card_layout = QVBoxLayout(summary_card)
+
+        if run_succeeded:
+            title_label = QLabel(
+                "Pipeline " + pipeline_name + " finished successfully in "
+                + elapsed_text + ".")
+        else:
+            title_label = QLabel(
+                "Pipeline " + pipeline_name + " failed after "
+                + elapsed_text + ".")
+        title_label.setWordWrap(True)
+        card_layout.addWidget(title_label)
+
+        if run_succeeded:
+            if new_output_paths:
+                listed_paths = new_output_paths[:self.run_summary_max_listed_files]
+                file_lines = ["New output files:"]
+                for output_path in listed_paths:
+                    file_lines.append("  " + os.path.basename(output_path))
+                if len(new_output_paths) > len(listed_paths):
+                    file_lines.append(
+                        "  ... and "
+                        + str(len(new_output_paths) - len(listed_paths))
+                        + " more")
+                files_label = QLabel("\n".join(file_lines))
+            else:
+                files_label = QLabel(
+                    "No new files appeared in the output folder during this run.")
+            files_label.setWordWrap(True)
+            card_layout.addWidget(files_label)
+
+            summary_button_layout = QHBoxLayout()
+            open_output_button = QPushButton("Open Output")
+            open_output_button.setToolTip(
+                "Open the newest output file, or the output folder when the "
+                "run produced no files")
+            open_output_button.clicked.connect(
+                partial(self.open_run_output, list(new_output_paths)))
+            summary_button_layout.addWidget(open_output_button)
+            load_outputs_button = QPushButton("Load in QGIS")
+            load_outputs_button.setToolTip(
+                "Load the run's raster and vector outputs into the project")
+            load_outputs_button.clicked.connect(
+                partial(self.load_run_outputs, list(new_output_paths)))
+            summary_button_layout.addWidget(load_outputs_button)
+            summary_button_layout.addStretch(1)
+            card_layout.addLayout(summary_button_layout)
+        else:
+            if error_lines:
+                error_label = QLabel("Last output lines:\n" + "\n".join(error_lines))
+            else:
+                error_label = QLabel("The run produced no output before failing.")
+            error_label.setWordWrap(True)
+            card_layout.addWidget(error_label)
+
+            summary_button_layout = QHBoxLayout()
+            view_log_button = QPushButton("View Full Log")
+            view_log_button.clicked.connect(self.switch_to_log_tab)
+            summary_button_layout.addWidget(view_log_button)
+            summary_button_layout.addStretch(1)
+            card_layout.addLayout(summary_button_layout)
+
+        if self.run_origin_tab == "chat":
+            self.chat_widget.add_widget_bubble(summary_card)
+        else:
+            self.pipeline_summary_layout.addWidget(summary_card)
+
+    def switch_to_log_tab(self):
+        """Bring the Log tab to the front of the dock."""
+        self.tab_widget.setCurrentIndex(self.tab_widget.count() - 1)
+
+    def open_run_output(self, output_paths):
+        """Open the newest run output file, or the output folder without one.
+
+        :param output_paths: The run's new output files, newest first.
+        :type output_paths: list
+        """
+        if output_paths:
+            target_path = output_paths[0]
+        else:
+            target_path = self.settings_manager.get_output_save_path()
+        try:
+            os.startfile(target_path)
+            self.append_log("Opened: " + target_path)
+        except OSError as open_error:
+            self.show_error(
+                "Could not open " + target_path + ": " + str(open_error))
+
+    def load_run_outputs(self, output_paths):
+        """Load the run's raster and vector output files into QGIS.
+
+        :param output_paths: The run's new output files, newest first.
+        :type output_paths: list
+        """
+        loaded_count = 0
+        for output_path in output_paths:
+            lowered_path = output_path.lower()
+            layer_name = os.path.splitext(os.path.basename(output_path))[0]
+            try:
+                if lowered_path.endswith(self.loadable_raster_extensions):
+                    load_raster(output_path, layer_name)
+                elif lowered_path.endswith(self.loadable_vector_extensions):
+                    load_vector(output_path, layer_name)
+                else:
+                    continue
+                loaded_count = loaded_count + 1
+                self.append_log("Loaded layer into QGIS: " + layer_name)
+            except Exception as load_error:
+                self.append_log(
+                    "Could not load " + layer_name + ": " + str(load_error))
+        if loaded_count == 0:
+            self.append_log(
+                "No loadable raster or vector outputs from this run.")
+
     def on_pipeline_run_completed(self, pipeline_name, exit_code):
-        """Log the result of a finished pipeline run and refresh the list.
+        """Show the result summary for a finished run and refresh the list.
+
+        The pipeline's context JSON last_run and last_run_status fields are
+        already updated inside PipelineManager.run_pipeline on both the
+        success and failure paths before this handler fires.
 
         :param pipeline_name: The pipeline that was run.
         :type pipeline_name: str
         :param exit_code: The subprocess exit code.
         :type exit_code: int
         """
+        elapsed_text = self.current_run_elapsed_text()
+        self.finish_run_ui()
         if exit_code == 0:
             self.append_log("Pipeline " + pipeline_name + " finished: success")
+            self.show_run_summary_card(
+                pipeline_name, True, elapsed_text,
+                self.scan_new_output_files(), [])
         else:
             self.append_log(
                 "Pipeline " + pipeline_name + " finished: failed (exit "
                 + str(exit_code) + ")")
+            self.show_run_summary_card(
+                pipeline_name, False, elapsed_text, [],
+                self.run_output_lines[-self.run_error_line_count:])
         self.refresh_pipeline_list()
 
     def on_pipeline_run_failed(self, error_message):
-        """Surface a pipeline run failure in the status label and Log tab.
+        """Show the failure summary when the run worker raised an exception.
 
         :param error_message: The failure description from the worker.
         :type error_message: str
         """
+        self.run_output_lines.append(error_message)
+        elapsed_text = self.current_run_elapsed_text()
+        self.finish_run_ui()
         self.show_error("Pipeline run failed: " + error_message)
+        self.show_run_summary_card(
+            str(self.running_pipeline_name), False, elapsed_text, [],
+            self.run_output_lines[-self.run_error_line_count:])
+        self.refresh_pipeline_list()
 
     def view_pipeline(self, pipeline_name):
         """Open the read-only code viewer for a saved pipeline.
@@ -1680,7 +2357,6 @@ class GeoGenieDockPanel(QDockWidget):
             self.append_log("Deleted: " + removed_path)
         if self.last_generated_pipeline_name == pipeline_name:
             self.last_generated_pipeline_name = None
-            self.pipeline_action_row.setVisible(False)
         self.refresh_pipeline_list()
 
     def on_schedule_type_changed(self, schedule_type):
@@ -1725,47 +2401,31 @@ class GeoGenieDockPanel(QDockWidget):
             "Register it with Windows Task Scheduler or cron; setup notes are "
             "at the bottom of the script.")
 
-    def restore_generate_button(self):
-        """Re-enable and relabel the Generate Plan button after a worker run."""
-        self.generate_plan_button.setEnabled(True)
-        self.generate_plan_button.setText("Generate Plan")
-
-    def clear_plan_display(self):
-        """Remove any approval card and hide the pipeline action row."""
-        existing_widget = self.plan_scroll_area.takeWidget()
-        if existing_widget is not None:
-            existing_widget.deleteLater()
-        self.approval_card = None
-        self.pipeline_action_row.setVisible(False)
-        self.last_generated_pipeline_name = None
-
-    def set_status(self, message, is_error):
-        """Set the AI tab status label text and colour.
-
-        :param message: The status text to display.
-        :type message: str
-        :param is_error: When true the text is shown in red.
-        :type is_error: bool
-        """
-        if is_error:
-            self.status_label.setStyleSheet("color: red;")
-        else:
-            self.status_label.setStyleSheet("")
-        self.status_label.setText(message)
-
     def show_error(self, error_message):
-        """Show an error in red on the status label and log it.
+        """Record an error in the Log tab.
 
-        :param error_message: The error text to display and log.
+        :param error_message: The error text to log.
         :type error_message: str
         """
-        self.set_status(error_message, is_error=True)
         self.append_log("Error: " + error_message)
 
     def open_settings_dialog(self):
-        """Open the modal settings dialog parented to this dock panel."""
+        """Open the modal settings dialog parented to this dock panel.
+
+        When the dialog's Replay Setup button was used the chat is cleared
+        and the scripted onboarding sequence starts again from the top.
+        """
         settings_dialog = SettingsDialog(self)
         settings_dialog.exec()
+        if settings_dialog.replay_setup_requested:
+            self.append_log("Setup replay requested from Settings.")
+            self.settings_manager.set_onboarded(False)
+            self.chat_widget.clear_messages()
+            self.conversation_messages = []
+            self.last_user_chat_message = ""
+            self.approval_card = None
+            self.tab_widget.setCurrentIndex(0)
+            self.start_onboarding()
 
     def closeEvent(self, event):
         """Emit closingPlugin so the host plugin can clean up, then accept."""

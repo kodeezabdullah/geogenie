@@ -10,8 +10,9 @@
  ***************************************************************************/
 
  Full settings dialog. All values are read from and written through
- SettingsManager. Phase 1 performs no network calls; the Test All Connections
- button only validates that fields are non-empty.
+ SettingsManager. The dialog performs no network calls; the Test All
+ Connections button only validates that fields are non-empty. The OpenRouter
+ API key is the single AI setting and is required for every AI feature.
 """
 
 from qgis.PyQt.QtWidgets import (
@@ -20,7 +21,7 @@ from qgis.PyQt.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QGroupBox,
-    QComboBox,
+    QLabel,
     QLineEdit,
     QPushButton,
     QDialogButtonBox,
@@ -35,14 +36,22 @@ class SettingsDialog(QDialog):
     """Dialog for editing every GeoGenie setting.
 
     On construction the dialog loads current values through SettingsManager. On
-    Save it writes them all back. The Test All Connections button is a Phase 1
-    stub that only checks fields are filled in and shows a summary.
+    Save it writes them all back. The Test All Connections button only checks
+    fields are filled in and shows a summary; no network calls are made. The
+    Replay Setup button flags the dock to restart the chat onboarding after
+    the dialog closes.
     """
 
-    def __init__(self, parent=None):
-        """Build the dialog and populate it from stored settings."""
+    def __init__(self, parent=None, focus_api_key=False):
+        """Build the dialog and populate it from stored settings.
+
+        :param focus_api_key: When true the OpenRouter API key field receives
+            focus once the dialog opens, used by the chat Add Key buttons.
+        :type focus_api_key: bool
+        """
         super(SettingsDialog, self).__init__(parent)
         self.settings_manager = SettingsManager()
+        self.replay_setup_requested = False
 
         self.setWindowTitle("GeoGenie Settings")
         self.setMinimumWidth(520)
@@ -54,9 +63,17 @@ class SettingsDialog(QDialog):
         dialog_layout.addWidget(self.build_usgs_group())
         dialog_layout.addWidget(self.build_paths_group())
 
+        bottom_button_layout = QHBoxLayout()
         self.test_connections_button = QPushButton("Test All Connections")
         self.test_connections_button.clicked.connect(self.test_all_connections)
-        dialog_layout.addWidget(self.test_connections_button)
+        bottom_button_layout.addWidget(self.test_connections_button)
+        self.replay_setup_button = QPushButton("Replay Setup")
+        self.replay_setup_button.setToolTip(
+            "Run the first-time setup walkthrough again in the Chat tab")
+        self.replay_setup_button.clicked.connect(self.request_replay_setup)
+        bottom_button_layout.addWidget(self.replay_setup_button)
+        bottom_button_layout.addStretch(1)
+        dialog_layout.addLayout(bottom_button_layout)
 
         button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -66,27 +83,28 @@ class SettingsDialog(QDialog):
 
         self.load_settings()
 
+        if focus_api_key:
+            self.openrouter_api_key_edit.setFocus()
+
     def build_ai_group(self):
-        """Build the AI mode, API key and primary model group box."""
+        """Build the AI group box holding the OpenRouter API key field."""
         ai_group_box = QGroupBox("AI")
         ai_form_layout = QFormLayout(ai_group_box)
-
-        self.ai_mode_combo = QComboBox()
-        self.ai_mode_combo.addItem("Free", SettingsManager.ai_mode_free)
-        self.ai_mode_combo.addItem("My OpenRouter Key", SettingsManager.ai_mode_own_key)
-        ai_form_layout.addRow("AI mode", self.ai_mode_combo)
 
         self.openrouter_api_key_edit = QLineEdit()
         self.openrouter_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.openrouter_api_key_edit.setPlaceholderText("sk-or-...")
         ai_form_layout.addRow("OpenRouter API key", self.openrouter_api_key_edit)
 
-        self.primary_model_combo = QComboBox()
-        for model_identifier in SettingsManager.free_model_fallback_chain:
-            self.primary_model_combo.addItem(model_identifier, model_identifier)
-        ai_form_layout.addRow("Primary model", self.primary_model_combo)
+        api_key_note_label = QLabel("Get a free key at openrouter.ai")
+        ai_form_layout.addRow("", api_key_note_label)
 
         return ai_group_box
+
+    def request_replay_setup(self):
+        """Flag the chat onboarding for replay and close the dialog saving edits."""
+        self.replay_setup_requested = True
+        self.save_settings()
 
     def build_copernicus_group(self):
         """Build the Copernicus Data Space credentials group box."""
@@ -141,17 +159,7 @@ class SettingsDialog(QDialog):
 
     def load_settings(self):
         """Populate every widget from the stored settings."""
-        ai_mode_index = self.ai_mode_combo.findData(self.settings_manager.get_ai_mode())
-        if ai_mode_index >= 0:
-            self.ai_mode_combo.setCurrentIndex(ai_mode_index)
-
         self.openrouter_api_key_edit.setText(self.settings_manager.get_openrouter_api_key())
-
-        primary_model_index = self.primary_model_combo.findData(
-            self.settings_manager.get_primary_model())
-        if primary_model_index >= 0:
-            self.primary_model_combo.setCurrentIndex(primary_model_index)
-
         self.copernicus_username_edit.setText(self.settings_manager.get_copernicus_username())
         self.copernicus_password_edit.setText(self.settings_manager.get_copernicus_password())
         self.usgs_username_edit.setText(self.settings_manager.get_usgs_username())
@@ -161,9 +169,7 @@ class SettingsDialog(QDialog):
 
     def save_settings(self):
         """Write every widget value back through SettingsManager and close."""
-        self.settings_manager.set_ai_mode(self.ai_mode_combo.currentData())
         self.settings_manager.set_openrouter_api_key(self.openrouter_api_key_edit.text())
-        self.settings_manager.set_primary_model(self.primary_model_combo.currentData())
         self.settings_manager.set_copernicus_username(self.copernicus_username_edit.text())
         self.settings_manager.set_copernicus_password(self.copernicus_password_edit.text())
         self.settings_manager.set_usgs_username(self.usgs_username_edit.text())
@@ -191,20 +197,18 @@ class SettingsDialog(QDialog):
             self.output_save_path_edit.setText(selected_directory)
 
     def test_all_connections(self):
-        """Phase 1 stub: validate fields are filled and show a summary.
+        """Validate fields are filled and show a summary.
 
-        No network calls are made in Phase 1. This only reports which credential
-        and configuration fields are present so the user can spot gaps early.
+        No network calls are made. This only reports which credential and
+        configuration fields are present so the user can spot gaps early.
         """
         summary_lines = []
 
-        if self.ai_mode_combo.currentData() == SettingsManager.ai_mode_own_key:
-            if self.openrouter_api_key_edit.text().strip():
-                summary_lines.append("OpenRouter API key: present")
-            else:
-                summary_lines.append("OpenRouter API key: MISSING (required for My OpenRouter Key mode)")
+        if self.openrouter_api_key_edit.text().strip():
+            summary_lines.append("OpenRouter API key: present")
         else:
-            summary_lines.append("AI mode: Free (no API key required)")
+            summary_lines.append(
+                "OpenRouter API key: MISSING (required, free at openrouter.ai)")
 
         if self.copernicus_username_edit.text().strip() and self.copernicus_password_edit.text().strip():
             summary_lines.append("Copernicus credentials: present")
@@ -229,4 +233,4 @@ class SettingsDialog(QDialog):
         QMessageBox.information(
             self,
             "GeoGenie — Field Check",
-            "Phase 1 field validation (no network calls were made):\n\n" + "\n".join(summary_lines))
+            "Field validation (no network calls were made):\n\n" + "\n".join(summary_lines))

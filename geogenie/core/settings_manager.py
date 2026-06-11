@@ -25,9 +25,6 @@ class SettingsManager:
 
     namespace_prefix = "geogenie/"
 
-    ai_mode_free = "free"
-    ai_mode_own_key = "own_key"
-
     default_pipeline_save_path = "D:/GIS_Pipelines/"
     default_output_save_path = "D:/GIS_Outputs/"
 
@@ -59,14 +56,6 @@ class SettingsManager:
         """
         return self.namespace_prefix + key_name
 
-    def get_ai_mode(self):
-        """Return the configured AI mode, defaulting to free."""
-        return self.settings.value(self.full_key("ai_mode"), self.ai_mode_free, type=str)
-
-    def set_ai_mode(self, ai_mode_value):
-        """Persist the AI mode ("free" or "own_key")."""
-        self.settings.setValue(self.full_key("ai_mode"), ai_mode_value)
-
     def get_openrouter_api_key(self):
         """Return the stored OpenRouter API key, or an empty string."""
         return self.settings.value(self.full_key("openrouter_api_key"), "", type=str)
@@ -75,16 +64,13 @@ class SettingsManager:
         """Persist the OpenRouter API key."""
         self.settings.setValue(self.full_key("openrouter_api_key"), openrouter_api_key_value)
 
-    def get_primary_model(self):
-        """Return the configured primary model, defaulting to the first free model."""
-        return self.settings.value(
-            self.full_key("primary_model"),
-            self.free_model_fallback_chain[0],
-            type=str)
+    def get_onboarded(self):
+        """Return whether the first-run chat onboarding has been completed."""
+        return self.settings.value(self.full_key("onboarded"), False, type=bool)
 
-    def set_primary_model(self, primary_model_value):
-        """Persist the selected primary model identifier."""
-        self.settings.setValue(self.full_key("primary_model"), primary_model_value)
+    def set_onboarded(self, onboarded_value):
+        """Persist whether the first-run chat onboarding has been completed."""
+        self.settings.setValue(self.full_key("onboarded"), onboarded_value)
 
     def get_copernicus_username(self):
         """Return the stored Copernicus Data Space username."""

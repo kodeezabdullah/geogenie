@@ -9,11 +9,16 @@
         license              : GNU GPL v2 or any later version
  ***************************************************************************/
 
- The AI core. Talks to OpenRouter to turn a plain English GIS task into a
- structured plan dictionary, and to suggest classification breakpoints for a
- finished analysis result. Network calls only happen when the user asks for
- a plan or a suggestion; nothing here runs on startup. All requests are
- driven through QThread workers so the QGIS UI never freezes.
+ The AI core. Talks to OpenRouter to drive the chat conversation that turns a
+ plain English GIS task into a structured plan dictionary, and to suggest
+ classification breakpoints for a finished analysis result. Every call
+ requires the user's stored OpenRouter API key as a bearer token; without a
+ key a NoApiKeyError is raised before any network traffic. Model selection is
+ fully automatic and invisible: the free model fallback chain is iterated and
+ model names are never surfaced to the user, only to the Log tab. Network
+ calls only happen when the user sends a message or asks for a suggestion;
+ nothing here runs on startup. All requests are driven through QThread
+ workers so the QGIS UI never freezes.
 """
 
 import json
@@ -25,25 +30,50 @@ from qgis.PyQt.QtCore import QThread, pyqtSignal
 from .settings_manager import SettingsManager
 
 
-class AICore:
-    """Generate a structured GIS plan from a plain English prompt via OpenRouter.
+class NoApiKeyError(Exception):
+    """Raised before any network call when no OpenRouter API key is stored."""
 
-    The class iterates the free model fallback chain defined in SettingsManager,
-    moving on whenever a model is rate limited or otherwise fails. When the user
-    runs in own_key mode the configured primary model is tried first with the
-    stored API key applied for higher limits.
+    default_message = (
+        "GeoGenie needs your free OpenRouter API key. Add it in Settings; "
+        "you can get one at openrouter.ai.")
+
+    def __init__(self, message=None):
+        """Construct the error with the default user-facing message."""
+        if message is None:
+            message = self.default_message
+        super(NoApiKeyError, self).__init__(message)
+
+
+class AICore:
+    """Drive the GeoGenie chat and classification suggestions via OpenRouter.
+
+    The class iterates the free model fallback chain defined in
+    SettingsManager, switching to the next model immediately on a rate limit,
+    a connection error, a malformed response, or no response within the
+    30 second hang-protection ceiling. The stored API key is mandatory and is
+    attached to every request; usage still costs nothing because only free
+    models are called.
     """
 
     openrouter_chat_completions_url = "https://openrouter.ai/api/v1/chat/completions"
-    request_timeout_seconds = 60
+    request_timeout_seconds = 30
+    chat_history_message_cap = 12
 
-    intent_parsing_system_prompt = (
-        "You are a senior GIS and remote sensing expert that converts a plain "
-        "English geospatial task into a single structured plan. You must reply "
-        "with ONLY a JSON object and nothing else: no prose, no explanation, no "
-        "markdown code fences.\n"
+    chat_system_prompt = (
+        "You are GeoGenie, a friendly GIS assistant inside QGIS. You help the "
+        "user turn a plain English geospatial task into one structured plan "
+        "through a short conversation. You must reply with ONLY a JSON object "
+        "each turn and nothing else: no prose outside the JSON, no markdown "
+        "code fences.\n"
         "\n"
-        "The JSON object must contain exactly these keys:\n"
+        "Each reply is exactly one of these two JSON shapes:\n"
+        "  {\"type\": \"question\", \"message\": \"...\"} when you still need "
+        "one essential detail. Ask at most one question per turn, keep it "
+        "short and friendly.\n"
+        "  {\"type\": \"plan\", \"message\": \"<one-line summary of what will "
+        "happen>\", \"plan\": {...}} once the task is clear enough to plan.\n"
+        "\n"
+        "The plan object must contain exactly these keys:\n"
         "  source: the primary data source name as a string\n"
         "  area: the area of interest described as a string\n"
         "  time_intent: a short human description of the time window as a string\n"
@@ -57,7 +87,8 @@ class AICore:
         "  estimated_size_mb: integer estimated download size in megabytes\n"
         "  estimated_time_min: integer estimated processing time in minutes\n"
         "\n"
-        "Smart source selection rules, apply the best match to the source key:\n"
+        "Smart source selection rules, apply the best match to the source key "
+        "silently without asking the user about it:\n"
         "  DEM or elevation tasks use ASTER\n"
         "  flood tasks use Sentinel-1 SAR\n"
         "  vegetation or NDVI tasks use Sentinel-2\n"
@@ -67,9 +98,13 @@ class AICore:
         "  administrative boundary tasks use GADM\n"
         "  building or road tasks use OSM via osmnx\n"
         "\n"
-        "When a value is not implied by the task choose a sensible default. Use "
-        "an empty list when a list key has no entries. Use \"none\" for schedule "
-        "when the task is one off."
+        "Never ask about values that have sensible defaults unless the user "
+        "raises them: cloud_cover_max defaults to 10, offset_days defaults to "
+        "2, export defaults to [\"pdf\"]. Only ask about something genuinely "
+        "essential and missing, like the area of interest. When a value is "
+        "not implied by the task choose a sensible default. Use an empty list "
+        "when a list key has no entries. Use \"none\" for schedule when the "
+        "task is one off. Never mention model names or internal tooling."
     )
 
     classification_suggestion_system_prompt = (
@@ -109,8 +144,7 @@ class AICore:
     ]
 
     all_models_failed_message = (
-        "All free models unavailable. Add an OpenRouter API key in Settings for "
-        "higher limits.")
+        "Something went wrong reaching the AI. Please try again in a moment.")
 
     def __init__(self, settings_manager=None):
         """Construct the AI core.
@@ -124,32 +158,13 @@ class AICore:
         else:
             self.settings_manager = settings_manager
 
-    def build_model_attempt_order(self):
-        """Return the ordered list of model identifiers to attempt.
-
-        In own_key mode the configured primary model is placed first, followed by
-        the free fallback chain with the primary model removed if it appears
-        there too. In free mode the free fallback chain is returned unchanged.
-
-        :returns: Model identifiers in the order they should be attempted.
-        :rtype: list
-        """
-        free_chain = list(self.settings_manager.free_model_fallback_chain)
-        if self.settings_manager.get_ai_mode() != SettingsManager.ai_mode_own_key:
-            return free_chain
-
-        primary_model = self.settings_manager.get_primary_model()
-        attempt_order = [primary_model]
-        for model_identifier in free_chain:
-            if model_identifier != primary_model:
-                attempt_order.append(model_identifier)
-        return attempt_order
-
     def call_openrouter(self, model, messages):
         """Send a single chat completion request to OpenRouter and return the text.
 
-        The stored OpenRouter API key is attached as a bearer token only when the
-        plugin is in own_key mode and a key is present. Free mode sends no key.
+        The stored OpenRouter API key is mandatory and attached as a bearer
+        token. When no key is stored a NoApiKeyError is raised before any
+        network traffic. The request aborts after 30 seconds as a
+        hang-protection ceiling so a stuck model never blocks the chain.
 
         :param model: The OpenRouter model identifier to call.
         :type model: str
@@ -159,15 +174,18 @@ class AICore:
         :returns: The assistant message content as text.
         :rtype: str
 
+        :raises NoApiKeyError: When no API key is stored.
         :raises requests.HTTPError: When the response status is an error.
         :raises ValueError: When the response body has no message content.
         """
-        request_headers = {"Content-Type": "application/json"}
-        if self.settings_manager.get_ai_mode() == SettingsManager.ai_mode_own_key:
-            openrouter_api_key = self.settings_manager.get_openrouter_api_key()
-            if openrouter_api_key:
-                request_headers["Authorization"] = "Bearer " + openrouter_api_key
+        openrouter_api_key = self.settings_manager.get_openrouter_api_key().strip()
+        if not openrouter_api_key:
+            raise NoApiKeyError()
 
+        request_headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + openrouter_api_key,
+        }
         request_body = {"model": model, "messages": messages}
 
         http_response = requests.post(
@@ -186,21 +204,76 @@ class AICore:
             raise ValueError("OpenRouter response contained no message content.")
         return message_content
 
-    def extract_plan_dictionary(self, response_text):
-        """Parse a plan dictionary out of raw model response text.
+    def request_with_fallback(self, messages, extract_function, log_callback=None):
+        """Run a request down the free model chain until one model succeeds.
 
-        Markdown code fences are stripped, the substring from the first opening
-        brace to the last closing brace is taken, and the result is parsed as
-        JSON. The presence of every required key is then validated.
+        Every model in the free fallback chain is tried in order. An HTTP 429
+        rate limit, a connection error, a timeout, or a malformed response
+        all cause an immediate switch to the next model with no delay. Each
+        per-model failure is reported through log_callback with the model
+        name and reason so it lands in the Log tab only; model names are
+        never part of any user-facing message. A missing API key aborts the
+        whole chain immediately.
+
+        :param messages: Chat messages in the OpenRouter request format.
+        :type messages: list
+        :param extract_function: Callable that parses and validates the raw
+            response text, raising ValueError on malformed output.
+        :type extract_function: callable
+        :param log_callback: Optional callable receiving one log line per
+            model failure.
+        :type log_callback: callable
+
+        :returns: The value returned by extract_function.
+        :rtype: object
+
+        :raises NoApiKeyError: When no API key is stored.
+        :raises RuntimeError: When every model in the chain fails.
+        """
+        for model_identifier in self.settings_manager.free_model_fallback_chain:
+            try:
+                response_text = self.call_openrouter(model_identifier, messages)
+                return extract_function(response_text)
+            except NoApiKeyError:
+                raise
+            except requests.HTTPError as http_error:
+                status_code = "unknown"
+                if http_error.response is not None:
+                    status_code = str(http_error.response.status_code)
+                failure_reason = "HTTP " + status_code
+                if status_code == "429":
+                    failure_reason = "HTTP 429 rate limited"
+            except requests.Timeout:
+                failure_reason = (
+                    "no response within "
+                    + str(self.request_timeout_seconds) + " seconds")
+            except requests.ConnectionError as connection_error:
+                failure_reason = "connection error: " + str(connection_error)
+            except ValueError as malformed_error:
+                failure_reason = "malformed response: " + str(malformed_error)
+            except Exception as unexpected_error:
+                failure_reason = "unexpected error: " + str(unexpected_error)
+            if log_callback is not None:
+                log_callback(
+                    "AI model " + model_identifier + " failed ("
+                    + failure_reason + "), switching to the next model.")
+
+        raise RuntimeError(self.all_models_failed_message)
+
+    def extract_json_object(self, response_text):
+        """Parse the JSON object embedded in raw model response text.
+
+        Markdown code fences are stripped, the substring from the first
+        opening brace to the last closing brace is taken, and the result is
+        parsed as JSON.
 
         :param response_text: The raw text returned by the model.
         :type response_text: str
 
-        :returns: The validated plan dictionary.
+        :returns: The parsed JSON object.
         :rtype: dict
 
-        :raises ValueError: When no JSON object is found, JSON parsing fails, or
-            a required key is missing.
+        :raises ValueError: When no JSON object is found or parsing fails.
         """
         cleaned_text = response_text.strip()
         if cleaned_text.startswith("```"):
@@ -217,12 +290,25 @@ class AICore:
 
         json_text = cleaned_text[first_brace_index:last_brace_index + 1]
         try:
-            plan_dictionary = json.loads(json_text)
+            return json.loads(json_text)
         except json.JSONDecodeError as decode_error:
             raise ValueError(
                 "The model returned text that is not valid JSON: "
                 + str(decode_error))
 
+    def validate_plan_dictionary(self, plan_dictionary):
+        """Check that every required plan key is present.
+
+        :param plan_dictionary: The plan object from a chat reply.
+        :type plan_dictionary: dict
+
+        :returns: The validated plan dictionary unchanged.
+        :rtype: dict
+
+        :raises ValueError: When the plan is not a dict or keys are missing.
+        """
+        if not isinstance(plan_dictionary, dict):
+            raise ValueError("The plan must be a JSON object.")
         missing_keys = []
         for required_key in self.required_plan_keys:
             if required_key not in plan_dictionary:
@@ -230,54 +316,85 @@ class AICore:
         if missing_keys:
             raise ValueError(
                 "The plan is missing required keys: " + ", ".join(missing_keys))
-
         return plan_dictionary
 
-    def generate_plan(self, user_prompt, model_switched_callback=None):
-        """Generate a validated plan dictionary from a user prompt.
+    def extract_chat_dictionary(self, response_text):
+        """Parse and validate one chat turn reply out of raw model text.
 
-        Each model in the attempt order is tried in turn. HTTP 429 rate limits
-        and any other exception cause the next model to be tried. When every
-        model has failed a clear exception is raised pointing the user at the
-        Settings API key.
+        The reply must be a JSON object whose type is either "question" with
+        a non-empty message, or "plan" with a one-line message and a plan
+        object carrying every required key.
 
-        :param user_prompt: The plain English GIS task from the user.
-        :type user_prompt: str
-        :param model_switched_callback: Optional callable invoked with each model
-            identifier as it is attempted, used to report progress to the UI.
-        :type model_switched_callback: callable
+        :param response_text: The raw text returned by the model.
+        :type response_text: str
 
-        :returns: The validated plan dictionary.
+        :returns: The validated chat reply with type, message, and for plan
+            replies a plan dictionary.
         :rtype: dict
 
-        :raises RuntimeError: When every model in the attempt order fails.
+        :raises ValueError: When the reply shape or the plan is malformed.
         """
-        messages = [
-            {"role": "system", "content": self.intent_parsing_system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
+        reply_dictionary = self.extract_json_object(response_text)
 
-        for model_identifier in self.build_model_attempt_order():
-            if model_switched_callback is not None:
-                model_switched_callback(model_identifier)
-            try:
-                response_text = self.call_openrouter(model_identifier, messages)
-                return self.extract_plan_dictionary(response_text)
-            except requests.HTTPError:
-                continue
-            except Exception:
-                continue
+        reply_type = reply_dictionary.get("type")
+        reply_message = str(reply_dictionary.get("message", "")).strip()
 
-        raise RuntimeError(self.all_models_failed_message)
+        if reply_type == "question":
+            if not reply_message:
+                raise ValueError("The question reply has an empty message.")
+            return {"type": "question", "message": reply_message}
+
+        if reply_type == "plan":
+            plan_dictionary = self.validate_plan_dictionary(
+                reply_dictionary.get("plan"))
+            if not reply_message:
+                reply_message = "Here is the plan I put together."
+            return {
+                "type": "plan",
+                "message": reply_message,
+                "plan": plan_dictionary,
+            }
+
+        raise ValueError(
+            "The reply type must be question or plan, got: " + str(reply_type))
+
+    def chat_turn(self, conversation_history, log_callback=None):
+        """Run one chat turn over the conversation and return the reply dict.
+
+        The history is capped at the last 12 messages. When the cap leaves an
+        assistant message first it is dropped so the conversation sent to the
+        model always alternates starting from a user message.
+
+        :param conversation_history: Messages as dicts with role and content,
+            alternating user and assistant, oldest first.
+        :type conversation_history: list
+        :param log_callback: Optional callable receiving one log line per
+            model failure.
+        :type log_callback: callable
+
+        :returns: The validated chat reply: {"type": "question", "message":
+            ...} or {"type": "plan", "message": ..., "plan": {...}}.
+        :rtype: dict
+
+        :raises NoApiKeyError: When no API key is stored.
+        :raises RuntimeError: When every model in the chain fails.
+        """
+        capped_history = list(conversation_history[-self.chat_history_message_cap:])
+        while capped_history and capped_history[0].get("role") != "user":
+            del capped_history[0]
+
+        messages = [{"role": "system", "content": self.chat_system_prompt}]
+        messages.extend(capped_history)
+
+        return self.request_with_fallback(
+            messages, self.extract_chat_dictionary, log_callback)
 
     def extract_classification_dictionary(self, response_text):
         """Parse a classification suggestion out of raw model response text.
 
-        Markdown code fences are stripped, the substring from the first
-        opening brace to the last closing brace is taken, and the result is
-        parsed as JSON. The classes list is then validated: it must be a non
-        empty list whose entries each carry a numeric threshold_upper and a
-        label, and the thresholds are sorted ascending before returning.
+        The classes list must be a non empty list whose entries each carry a
+        numeric threshold_upper and a label; the thresholds are sorted
+        ascending before returning.
 
         :param response_text: The raw text returned by the model.
         :type response_text: str
@@ -288,26 +405,7 @@ class AICore:
         :raises ValueError: When no JSON object is found, JSON parsing fails,
             or the classes list is missing or malformed.
         """
-        cleaned_text = response_text.strip()
-        if cleaned_text.startswith("```"):
-            cleaned_text = cleaned_text.replace("```json", "", 1)
-            cleaned_text = cleaned_text.replace("```", "")
-            cleaned_text = cleaned_text.strip()
-
-        first_brace_index = cleaned_text.find("{")
-        last_brace_index = cleaned_text.rfind("}")
-        if first_brace_index == -1 or last_brace_index <= first_brace_index:
-            raise ValueError(
-                "The model did not return a JSON object. Raw response: "
-                + response_text[:300])
-
-        json_text = cleaned_text[first_brace_index:last_brace_index + 1]
-        try:
-            suggestion_dictionary = json.loads(json_text)
-        except json.JSONDecodeError as decode_error:
-            raise ValueError(
-                "The model returned text that is not valid JSON: "
-                + str(decode_error))
+        suggestion_dictionary = self.extract_json_object(response_text)
 
         suggested_classes = suggestion_dictionary.get("classes")
         if not isinstance(suggested_classes, list) or not suggested_classes:
@@ -342,28 +440,28 @@ class AICore:
         }
 
     def suggest_classification(
-            self, stats_dictionary, analysis_type,
-            model_switched_callback=None):
+            self, stats_dictionary, analysis_type, log_callback=None):
         """Suggest classification breakpoints for an analysis result.
 
         The result statistics and the analysis type are sent through the same
-        model fallback chain used for plan generation. This is the only
-        network call in the analysis workflow and runs strictly after the
-        user has triggered it.
+        model fallback chain used for the chat. This is the only network call
+        in the analysis workflow and runs strictly after the user has
+        triggered it.
 
         :param stats_dictionary: The statistics from Analyzer.stats or
             SarFlood.suggest_threshold.
         :type stats_dictionary: dict
         :param analysis_type: One of "ndvi", "ndwi", or "flood".
         :type analysis_type: str
-        :param model_switched_callback: Optional callable invoked with each
-            model identifier as it is attempted.
-        :type model_switched_callback: callable
+        :param log_callback: Optional callable receiving one log line per
+            model failure.
+        :type log_callback: callable
 
         :returns: A dict with the keys classes and explanation.
         :rtype: dict
 
-        :raises RuntimeError: When every model in the attempt order fails.
+        :raises NoApiKeyError: When no API key is stored.
+        :raises RuntimeError: When every model in the chain fails.
         """
         user_message = (
             "Analysis type: " + str(analysis_type) + "\n"
@@ -374,63 +472,54 @@ class AICore:
             {"role": "user", "content": user_message},
         ]
 
-        for model_identifier in self.build_model_attempt_order():
-            if model_switched_callback is not None:
-                model_switched_callback(model_identifier)
-            try:
-                response_text = self.call_openrouter(model_identifier, messages)
-                return self.extract_classification_dictionary(response_text)
-            except requests.HTTPError:
-                continue
-            except Exception:
-                continue
-
-        raise RuntimeError(self.all_models_failed_message)
+        return self.request_with_fallback(
+            messages, self.extract_classification_dictionary, log_callback)
 
 
-class PlanWorker(QThread):
-    """Run AICore.generate_plan on a background thread.
+class ChatWorker(QThread):
+    """Run AICore.chat_turn on a background thread.
 
-    The QGIS main thread stays responsive while the network round trips happen.
-    Results and failures are delivered through signals. The model_switched
-    signal fires for every model the worker attempts so the UI can show which
-    model is currently being tried.
+    The QGIS main thread stays responsive while the network round trips
+    happen. The validated reply arrives through the finished signal, a
+    missing API key through the api_key_missing signal, and any other
+    failure through the error signal. Per-model failure lines arrive through
+    the log_line signal for the Log tab only.
     """
 
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
-    model_switched = pyqtSignal(str)
+    api_key_missing = pyqtSignal()
+    log_line = pyqtSignal(str)
 
-    def __init__(self, user_prompt, ai_core=None, parent=None):
+    def __init__(self, conversation_history, ai_core=None, parent=None):
         """Construct the worker.
 
-        :param user_prompt: The plain English GIS task to plan for.
-        :type user_prompt: str
-        :param ai_core: Optional shared AICore. A new one is created when none
-            is supplied.
+        :param conversation_history: Messages as dicts with role and content,
+            alternating user and assistant, oldest first. The list is copied
+            so later edits cannot race the worker thread.
+        :type conversation_history: list
+        :param ai_core: Optional shared AICore. A new one is created when
+            none is supplied.
         :type ai_core: AICore
         """
-        super(PlanWorker, self).__init__(parent)
-        self.user_prompt = user_prompt
+        super(ChatWorker, self).__init__(parent)
+        self.conversation_history = list(conversation_history)
         if ai_core is None:
             self.ai_core = AICore()
         else:
             self.ai_core = ai_core
 
     def run(self):
-        """Generate the plan and emit either finished or error.
-
-        The model_switched signal is emitted from the worker thread for each
-        model attempted. Every failure is converted into an error signal so the
-        UI can surface it in the Log tab.
-        """
+        """Run the chat turn and emit finished, api_key_missing, or error."""
         try:
-            plan_dictionary = self.ai_core.generate_plan(
-                self.user_prompt,
-                model_switched_callback=self.model_switched.emit)
-            self.finished.emit(plan_dictionary)
-        except Exception as generation_error:
-            self.error.emit(str(generation_error))
+            reply_dictionary = self.ai_core.chat_turn(
+                self.conversation_history,
+                log_callback=self.log_line.emit)
+            self.finished.emit(reply_dictionary)
+        except NoApiKeyError:
+            self.api_key_missing.emit()
+        except Exception as chat_error:
+            self.error.emit(str(chat_error))
 
 
 class ClassificationSuggestionWorker(QThread):
@@ -438,14 +527,13 @@ class ClassificationSuggestionWorker(QThread):
 
     The QGIS main thread stays responsive while the network round trips
     happen. The validated suggestion arrives through the finished signal and
-    any failure through the error signal. The model_switched signal fires for
-    every model the worker attempts so the UI can show which model is
-    currently being tried.
+    any failure through the error signal. Per-model failure lines arrive
+    through the log_line signal for the Log tab only.
     """
 
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
-    model_switched = pyqtSignal(str)
+    log_line = pyqtSignal(str)
 
     def __init__(self, stats_dictionary, analysis_type, ai_core=None, parent=None):
         """Construct the worker.
@@ -472,7 +560,7 @@ class ClassificationSuggestionWorker(QThread):
             suggestion_dictionary = self.ai_core.suggest_classification(
                 self.stats_dictionary,
                 self.analysis_type,
-                model_switched_callback=self.model_switched.emit)
+                log_callback=self.log_line.emit)
             self.finished.emit(suggestion_dictionary)
         except Exception as suggestion_error:
             self.error.emit(str(suggestion_error))
