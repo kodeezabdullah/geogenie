@@ -82,9 +82,11 @@ from .icons import ICON_SIZE_BUTTON, ICON_SIZE_INLINE, get_icon, get_pixmap
 from .settings_dialog import SettingsDialog
 from .approval_card import ApprovalCard
 from .chat_widget import ChatWidget
+from .dependency_card import DependencyCard
 from .pipeline_viewer import PipelineViewerDialog
 from .layout_chooser import LayoutChooser, LayoutPreviewDialog, ManualLayoutSetup
 from ..core.ai_core import ChatWorker, ClassificationSuggestionWorker
+from ..core.dependency_checker import find_missing_dependencies
 from ..core.layout_generator import LayoutGenerator
 from ..core.pipeline_manager import PipelineManager, PipelineRunWorker
 from ..core.settings_manager import SettingsManager
@@ -409,7 +411,7 @@ class GeoGenieDockPanel(QDockWidget):
         if self.settings_manager.get_openrouter_api_key().strip():
             self.chat_widget.add_checkmark_message(
                 "OpenRouter API key already saved.")
-            self.show_onboarding_copernicus_step()
+            self.show_onboarding_libraries_step()
             return
 
         key_card = self.build_chat_action_card(
@@ -440,11 +442,49 @@ class GeoGenieDockPanel(QDockWidget):
             self.disable_onboarding_step_buttons()
             self.onboarding_why_label = None
             self.chat_widget.add_checkmark_message("OpenRouter API key saved.")
-            self.show_onboarding_copernicus_step()
+            self.show_onboarding_libraries_step()
         else:
             self.chat_widget.add_assistant_message(
                 "No key saved yet. GeoGenie needs the free key before it can "
                 "continue. Click Add Key when you are ready.")
+
+    def show_onboarding_libraries_step(self):
+        """Run the local Python library check and show the right onboarding bubble.
+
+        The check is local with zero network calls. When nothing is missing a
+        checkmark bubble appears and the sequence advances on its own. When
+        libraries are missing a friendly line plus the reusable dependency
+        card render; the card offers Recheck (re-runs the check and, once
+        everything is installed, advances the sequence) and Skip for now
+        (continues onboarding with the affected features still disabled). The
+        step can never block onboarding because Skip is always available.
+        """
+        if not find_missing_dependencies():
+            self.chat_widget.add_checkmark_message(
+                "All Python libraries are installed.")
+            self.show_onboarding_copernicus_step()
+            return
+
+        self.chat_widget.add_assistant_message(
+            "A couple of features need extra Python libraries. Here's how to "
+            "add them, or skip and do it later.")
+        libraries_card = DependencyCard(
+            on_skip=self.on_onboarding_skip_libraries,
+            on_all_installed=self.on_onboarding_libraries_installed)
+        self.chat_widget.add_widget_bubble(libraries_card)
+
+    def on_onboarding_libraries_installed(self):
+        """Advance past the library step once a recheck finds nothing missing."""
+        self.chat_widget.add_checkmark_message(
+            "All Python libraries are installed.")
+        self.show_onboarding_copernicus_step()
+
+    def on_onboarding_skip_libraries(self):
+        """Skip the library step, noting affected features stay disabled."""
+        self.chat_widget.add_checkmark_message(
+            "Skipped the library check for now. Features that need those "
+            "libraries stay disabled until they are installed.")
+        self.show_onboarding_copernicus_step()
 
     def show_onboarding_copernicus_step(self):
         """Show the optional Copernicus credentials step."""
@@ -628,6 +668,39 @@ class GeoGenieDockPanel(QDockWidget):
             return
         self.append_log("Retrying the last chat message.")
         self.start_chat_turn()
+
+    def is_missing_library_error(self, error_message):
+        """Tell whether a feature failure was caused by a missing library.
+
+        The fetch, analyze, and SAR modules raise ImportError carrying the
+        exact pip command when an optional library is absent; those messages
+        all say the library is required and not installed. Matching on that
+        wording lets the error bubble offer an Install guide button only when
+        it can actually help.
+
+        :param error_message: The user-facing failure description.
+        :type error_message: str
+
+        :returns: True when the message looks like a missing-library failure.
+        :rtype: bool
+        """
+        lowered_message = error_message.lower()
+        return "not installed" in lowered_message or "pip install" in lowered_message
+
+    def post_dependency_card(self, target_chat_widget):
+        """Post the reusable dependency card into a chat as a recovery guide.
+
+        Used by the Install guide button on missing-library error bubbles and
+        by the settings Check dependencies button. The card has no Skip button
+        here because there is no onboarding sequence to continue; it just
+        checks, lists what is missing, and offers Copy and Recheck.
+
+        :param target_chat_widget: The chat widget to embed the card into.
+        :type target_chat_widget: ChatWidget
+        """
+        self.append_log("Dependency card posted into chat.")
+        dependency_card = DependencyCard()
+        target_chat_widget.add_widget_bubble(dependency_card)
 
     def on_chat_api_key_missing(self):
         """Render the Add Key bubble when the worker found no stored key."""
@@ -1662,7 +1735,12 @@ class GeoGenieDockPanel(QDockWidget):
         self.set_fetch_status(error_message, is_error=True)
         if self.fetch_chat_search_pending:
             self.fetch_chat_search_pending = False
-            self.fetch_chat_widget.add_error_message(error_message)
+            install_guide_callback = None
+            if self.is_missing_library_error(error_message):
+                install_guide_callback = partial(
+                    self.post_dependency_card, self.fetch_chat_widget)
+            self.fetch_chat_widget.add_error_message(
+                error_message, install_guide_callback=install_guide_callback)
 
     def start_scene_download(self):
         """Download the checked scenes on a background worker into the output path.
@@ -2217,7 +2295,12 @@ class GeoGenieDockPanel(QDockWidget):
         self.set_analyze_status(error_message, is_error=True)
         if self.analyze_chat_run_pending:
             self.analyze_chat_run_pending = False
-            self.analyze_chat_widget.add_error_message(error_message)
+            install_guide_callback = None
+            if self.is_missing_library_error(error_message):
+                install_guide_callback = partial(
+                    self.post_dependency_card, self.analyze_chat_widget)
+            self.analyze_chat_widget.add_error_message(
+                error_message, install_guide_callback=install_guide_callback)
 
     def start_ai_suggestion(self):
         """Request classification breakpoints from the AI for the last result.
@@ -2478,7 +2561,7 @@ class GeoGenieDockPanel(QDockWidget):
         self.pipeline_chat_widget.new_chat_requested.connect(
             partial(self.on_scoped_new_chat_requested, "pipeline"))
         self.scoped_chat_widgets["pipeline"] = self.pipeline_chat_widget
-        pipeline_tab_layout.addWidget(self.pipeline_chat_widget, 1)
+        pipeline_tab_layout.addWidget(self.pipeline_chat_widget, 2)
 
         list_heading_layout = QHBoxLayout()
         list_heading_label = QLabel("Saved pipelines")
@@ -3460,6 +3543,10 @@ class GeoGenieDockPanel(QDockWidget):
             self.approval_card = None
             self.tab_widget.setCurrentIndex(0)
             self.start_onboarding()
+        elif settings_dialog.check_dependencies_requested:
+            self.append_log("Dependency check requested from Settings.")
+            self.tab_widget.setCurrentIndex(0)
+            self.post_dependency_card(self.chat_widget)
 
     def closeEvent(self, event):
         """Emit closingPlugin so the host plugin can clean up, then accept."""

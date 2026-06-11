@@ -54,6 +54,7 @@ class SettingsDialog(QDialog):
         super(SettingsDialog, self).__init__(parent)
         self.settings_manager = SettingsManager()
         self.replay_setup_requested = False
+        self.check_dependencies_requested = False
 
         self.setWindowTitle("GeoGenie Settings")
         self.setMinimumWidth(520)
@@ -80,6 +81,12 @@ class SettingsDialog(QDialog):
             "Run the first-time setup walkthrough again in the Chat tab")
         self.replay_setup_button.clicked.connect(self.request_replay_setup)
         bottom_button_layout.addWidget(self.replay_setup_button)
+        self.check_dependencies_button = QPushButton("Check dependencies")
+        self.check_dependencies_button.setToolTip(
+            "Show the Python library check in the Chat tab")
+        self.check_dependencies_button.clicked.connect(
+            self.request_check_dependencies)
+        bottom_button_layout.addWidget(self.check_dependencies_button)
         bottom_button_layout.addStretch(1)
         dialog_layout.addLayout(bottom_button_layout)
 
@@ -140,6 +147,15 @@ class SettingsDialog(QDialog):
     def request_replay_setup(self):
         """Flag the chat onboarding for replay and close the dialog saving edits."""
         self.replay_setup_requested = True
+        self.save_settings()
+
+    def request_check_dependencies(self):
+        """Flag the dependency card for the Chat tab and close, saving edits.
+
+        The dock posts the reusable dependency card into the Chat tab and
+        switches to it; the check itself is local with no network calls.
+        """
+        self.check_dependencies_requested = True
         self.save_settings()
 
     def build_copernicus_group(self):

@@ -420,13 +420,18 @@ class ChatWidget(QWidget):
         row_layout.addStretch(self.bubble_gap_stretch)
         self.insert_bubble_row(row_widget)
 
-    def add_error_message(self, message_text, retry_callback=None):
-        """Append an error-styled assistant bubble with an optional Retry button.
+    def add_error_message(self, message_text, retry_callback=None,
+                          install_guide_callback=None):
+        """Append an error-styled assistant bubble with optional action buttons.
 
         :param message_text: The user-facing error text.
         :type message_text: str
         :param retry_callback: Optional callable wired to a Retry button.
         :type retry_callback: callable
+        :param install_guide_callback: Optional callable wired to an Install
+            guide button, shown when the failure was a missing library so the
+            user can post the dependency card without replaying setup.
+        :type install_guide_callback: callable
         """
         bubble_frame = QFrame()
         bubble_frame.setObjectName("errorBubble")
@@ -449,15 +454,22 @@ class ChatWidget(QWidget):
         message_row_layout.addWidget(error_label, 1)
         bubble_layout.addLayout(message_row_layout)
 
-        if retry_callback is not None:
-            retry_button_layout = QHBoxLayout()
-            retry_button_layout.addStretch(1)
-            retry_button = QPushButton("Retry")
-            retry_button.setIcon(
-                get_icon("refresh", self.tokens["text_primary"]))
-            retry_button.clicked.connect(retry_callback)
-            retry_button_layout.addWidget(retry_button)
-            bubble_layout.addLayout(retry_button_layout)
+        if retry_callback is not None or install_guide_callback is not None:
+            button_row_layout = QHBoxLayout()
+            button_row_layout.addStretch(1)
+            if install_guide_callback is not None:
+                install_guide_button = QPushButton("Install guide")
+                install_guide_button.setIcon(
+                    get_icon("download", self.tokens["text_primary"]))
+                install_guide_button.clicked.connect(install_guide_callback)
+                button_row_layout.addWidget(install_guide_button)
+            if retry_callback is not None:
+                retry_button = QPushButton("Retry")
+                retry_button.setIcon(
+                    get_icon("refresh", self.tokens["text_primary"]))
+                retry_button.clicked.connect(retry_callback)
+                button_row_layout.addWidget(retry_button)
+            bubble_layout.addLayout(button_row_layout)
 
         row_widget = QWidget()
         row_layout = QHBoxLayout(row_widget)
