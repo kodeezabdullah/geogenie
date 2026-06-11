@@ -41,6 +41,76 @@ nodata_value = -9999.0
 
 archive_suffixes = (".zip", ".tar", ".tar.gz", ".tgz")
 
+
+def is_within_directory(directory, target_path):
+    """Return whether target_path resolves to a location inside directory.
+
+    Used to reject archive members whose names would escape the extraction
+    directory (the Zip Slip / Tar Slip path traversal class), where a member
+    named like ../../evil.txt would otherwise be written outside the intended
+    folder.
+
+    :param directory: The directory extraction must stay inside.
+    :type directory: str
+    :param target_path: The candidate path a member would be written to.
+    :type target_path: str
+
+    :returns: True when target_path is the directory or sits beneath it.
+    :rtype: bool
+    """
+    real_directory = os.path.realpath(directory)
+    real_target = os.path.realpath(target_path)
+    common_prefix = os.path.commonpath([real_directory, real_target])
+    return common_prefix == real_directory
+
+
+def safe_extract_zip(zip_handle, extract_directory):
+    """Extract a ZipFile member by member, rejecting any that escape bounds.
+
+    Each member is validated and then extracted individually rather than with
+    extractall, so a member whose name would write outside extract_directory
+    is never unpacked at all.
+
+    :param zip_handle: An open zipfile.ZipFile.
+    :type zip_handle: zipfile.ZipFile
+    :param extract_directory: The directory extraction must stay inside.
+    :type extract_directory: str
+
+    :raises ValueError: When any member would be written outside the directory.
+    """
+    for member_name in zip_handle.namelist():
+        member_target = os.path.join(extract_directory, member_name)
+        if not is_within_directory(extract_directory, member_target):
+            raise ValueError(
+                "Unsafe path in archive (path traversal blocked): " + member_name)
+        zip_handle.extract(member_name, extract_directory)
+
+
+def safe_extract_tar(tar_handle, extract_directory):
+    """Extract a tarfile member by member, rejecting any that escape bounds.
+
+    Each member is validated and then extracted individually rather than with
+    extractall. On Python 3.12 and newer the standard library "data" filter is
+    also applied as defence in depth against unsafe member types.
+
+    :param tar_handle: An open tarfile.TarFile.
+    :type tar_handle: tarfile.TarFile
+    :param extract_directory: The directory extraction must stay inside.
+    :type extract_directory: str
+
+    :raises ValueError: When any member would be written outside the directory.
+    """
+    supports_data_filter = hasattr(tarfile, "data_filter")
+    for member in tar_handle.getmembers():
+        member_target = os.path.join(extract_directory, member.name)
+        if not is_within_directory(extract_directory, member_target):
+            raise ValueError(
+                "Unsafe path in archive (path traversal blocked): " + member.name)
+        if supports_data_filter:
+            tar_handle.extract(member, extract_directory, filter="data")
+        else:
+            tar_handle.extract(member, extract_directory)
+
 # Sentinel-2 band files look like T42RUN_20260101T054211_B04.jp2 (L1C) or
 # T42RUN_20260101T054211_B04_10m.jp2 (L2A R10m/R20m/R60m folders). The optional
 # resolution group lets one pattern cover both structures.
@@ -232,10 +302,10 @@ class Analyzer:
             lower_archive_name = archive_file_name.lower()
             if lower_archive_name.endswith(".zip"):
                 with zipfile.ZipFile(zip_path, "r") as archive_handle:
-                    archive_handle.extractall(extract_directory)
+                    safe_extract_zip(archive_handle, extract_directory)
             elif lower_archive_name.endswith((".tar", ".tar.gz", ".tgz")):
                 with tarfile.open(zip_path, "r:*") as archive_handle:
-                    archive_handle.extractall(extract_directory)
+                    safe_extract_tar(archive_handle, extract_directory)
             else:
                 raise ValueError(
                     "Unrecognised product archive type: " + archive_file_name

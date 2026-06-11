@@ -43,6 +43,31 @@ from qgis.PyQt.QtCore import QThread, pyqtSignal
 
 pyrosar_pip_command = "python -m pip install pyroSAR"
 
+
+def safe_extract_zip(zip_handle, extract_directory):
+    """Extract a ZipFile only after checking every member stays in bounds.
+
+    Rejects archive members whose names would escape the extraction directory
+    (the Zip Slip path traversal class) before writing anything to disk.
+
+    :param zip_handle: An open zipfile.ZipFile.
+    :type zip_handle: zipfile.ZipFile
+    :param extract_directory: The directory extraction must stay inside.
+    :type extract_directory: str
+
+    :raises ValueError: When any member would be written outside the directory.
+    """
+    real_extract_directory = os.path.realpath(extract_directory)
+    for member_name in zip_handle.namelist():
+        member_target = os.path.realpath(
+            os.path.join(extract_directory, member_name))
+        common_prefix = os.path.commonpath(
+            [real_extract_directory, member_target])
+        if common_prefix != real_extract_directory:
+            raise ValueError(
+                "Unsafe path in archive (path traversal blocked): " + member_name)
+        zip_handle.extract(member_name, extract_directory)
+
 db_nodata_value = -9999.0
 flood_mask_nodata_value = 255
 
@@ -145,7 +170,7 @@ class SarFlood:
             if progress_callback is not None:
                 progress_callback("Extracting GRD product: " + grd_zip_path)
             with zipfile.ZipFile(grd_zip_path, "r") as archive_handle:
-                archive_handle.extractall(extract_directory)
+                safe_extract_zip(archive_handle, extract_directory)
 
         measurement_paths = []
         for walk_root, walk_directories, walk_file_names in os.walk(extract_directory):
