@@ -10,7 +10,8 @@ The whole experience is conversational. One chat produces one plan and one run.
 GeoGenie proposes a plan, you approve it, and it executes — downloading data,
 computing the result, building the layout, and reporting progress as it goes.
 The pipeline it writes is plain Python you can read, re-run, edit, or schedule
-without GeoGenie or even QGIS in the loop.
+without GeoGenie or even QGIS in the loop. Nothing runs in the background and no
+network call happens without you asking for it.
 
 <!-- SCREENSHOT: GeoGenie chat panel showing a plan approval card. Add docs/screenshot-chat.png and uncomment: -->
 <!-- ![GeoGenie chat panel with a plan approval card](docs/screenshot-chat.png) -->

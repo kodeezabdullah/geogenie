@@ -8,7 +8,7 @@ name=GeoGenie
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=AI-powered GIS workflow automation through a chat interface. Describe a task in plain English and GeoGenie downloads satellite data, runs analysis, generates a reusable PyQGIS pipeline, and exports a map. Requires your own free OpenRouter API key; uses free models, so AI usage costs nothing.
-version=1.0.0
+version=1.0.1
 author=kodeezabdullah
 email=abdullah.gis.services@gmail.com
 
